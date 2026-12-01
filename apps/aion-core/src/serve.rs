@@ -651,6 +651,9 @@ pub async fn run(addr: &str) -> Result<(), Box<dyn std::error::Error>> {
         let script = dir.join("tts_server.py");
         let _ = std::fs::write(&script, include_str!("../../tts-sidecar/tts_server.py"));
         let py = dir.join("venv/bin/python");
+        if tts_disabled() {
+            return;
+        }
         if !py.exists() {
             tracing::info!("sidecar TTS no instalado (sin venv) → voz del sistema como fallback");
             return;
@@ -693,6 +696,9 @@ pub async fn run(addr: &str) -> Result<(), Box<dyn std::error::Error>> {
         let script = dir.join("tts_chatterbox.py");
         let _ = std::fs::write(&script, include_str!("../../tts-sidecar/tts_chatterbox.py"));
         let py = dir.join("venv-cb/bin/python");
+        if tts_disabled() {
+            return;
+        }
         if !py.exists() {
             tracing::info!(
                 "sidecar de voz clonada no instalado (sin venv-cb) → se usa Piper/Kokoro"
@@ -736,6 +742,9 @@ pub async fn run(addr: &str) -> Result<(), Box<dyn std::error::Error>> {
         let script = dir.join("tts_qwen.py");
         let _ = std::fs::write(&script, include_str!("../../tts-sidecar/tts_qwen.py"));
         let py = dir.join("venv-mlx/bin/python");
+        if tts_disabled() {
+            return;
+        }
         if !py.exists() {
             tracing::info!(
                 "sidecar de voz Qwen3 no instalado (sin venv-mlx) → se usa Piper/Kokoro"
@@ -6249,6 +6258,16 @@ fn mark_activity() {
     // Persistencia entre reinicios: permite a AION saber «hace cuánto no hablamos».
     crate::awareness::touch_user_presence();
 }
+/// Voz local desactivada a mano: existe `~/.../AION/tts_off`. Los servidores de voz ocupan ~2 GB
+/// de RAM; en un Mac justo (32 GB con un modelo de 17 GB) liberarlos deja generar al LLM.
+fn tts_disabled() -> bool {
+    let off = crate::app_data_dir().join("tts_off").exists();
+    if off {
+        tracing::info!("voz local desactivada (tts_off) → no se arrancan los servidores de voz");
+    }
+    off
+}
+
 fn idle_secs() -> i64 {
     now_secs() - activity().load(std::sync::atomic::Ordering::Relaxed)
 }

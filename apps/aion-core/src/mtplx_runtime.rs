@@ -147,6 +147,48 @@ pub(crate) fn serve_args(chat: &str, embed: &str, port: &str) -> Vec<String> {
     a
 }
 
+const GIB: u64 = 1 << 30;
+
+/// Ajustes de memoria de MTPLX para Macs justos (≤ 48 GB), medidos en un M-series de 32 GB con
+/// Inkling (17 GB fijados en RAM):
+/// - `MTPLX_SYSTEM_MEMORY_SHED_FLOOR_BYTES` = 1,5 GiB. MTPLX exige por defecto el DOBLE de su suelo
+///   de aborto (memoria fijada / 16 ≈ 1,4 GB → ~2,75 GB libres) para admitir una petición: con un
+///   modelo de 17 GB eso rechazaba casi todo. El suelo de ABORTO (la protección real contra el
+///   colapso) no se toca: si la memoria baja de ahí durante el prefill, MTPLX sigue abortando.
+/// - `MTPLX_SESSION_BANK_MAX_BYTES` = 2 GiB. La caché de prefijos (7 GB por defecto) se comía ese
+///   margen y hacía fallar el turno siguiente. 2 GiB caben de sobra para el prefijo de AION.
+///
+/// Resultado: primer turno ~19 s en frío, siguientes ~1,6-1,9 s (5.120 tokens reutilizados), sin
+/// rechazos y sin swap. Variables ya definidas por el usuario mandan; `AION_MTPLX_SHED_FLOOR_GB`
+/// y `AION_MTPLX_SESSION_BANK_GB` ajustan los valores.
+pub(crate) fn memory_env(ram_gb: f64) -> Vec<(String, String)> {
+    if ram_gb <= 0.0 || ram_gb > 48.0 {
+        return Vec::new();
+    }
+    let gib = |var: &str, default: f64| -> String {
+        let v = std::env::var(var)
+            .ok()
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|v| *v > 0.0)
+            .unwrap_or(default);
+        ((v * GIB as f64) as u64).to_string()
+    };
+    let mut out = Vec::new();
+    if std::env::var("MTPLX_SYSTEM_MEMORY_SHED_FLOOR_BYTES").is_err() {
+        out.push((
+            "MTPLX_SYSTEM_MEMORY_SHED_FLOOR_BYTES".into(),
+            gib("AION_MTPLX_SHED_FLOOR_GB", 1.5),
+        ));
+    }
+    if std::env::var("MTPLX_SESSION_BANK_MAX_BYTES").is_err() {
+        out.push((
+            "MTPLX_SESSION_BANK_MAX_BYTES".into(),
+            gib("AION_MTPLX_SESSION_BANK_GB", 2.0),
+        ));
+    }
+    out
+}
+
 /// Asegura que haya un MTPLX escuchando. Idempotente. Devuelve `true` si quedó disponible.
 async fn ensure_running() -> bool {
     if is_up().await {
@@ -162,6 +204,11 @@ async fn ensure_running() -> bool {
         .open(crate::app_data_dir().join("mtplx.log"));
     let mut cmd = Command::new(&bin);
     cmd.args(&args);
+    let ram_gb = crate::onboarding::scan().ram_gb;
+    for (k, v) in memory_env(ram_gb) {
+        tracing::info!(var = %k, valor = %v, ram_gb, "MTPLX: ajuste de memoria para Mac justo");
+        cmd.env(k, v);
+    }
     match log {
         Ok(f) => {
             let f2 = f.try_clone().ok();
@@ -224,6 +271,35 @@ fn shutdown() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn memory_env_only_on_tight_macs() {
+        assert!(
+            memory_env(64.0).is_empty(),
+            "un Mac holgado usa los valores de MTPLX"
+        );
+        assert!(
+            memory_env(0.0).is_empty(),
+            "sin lectura de RAM no se toca nada"
+        );
+        let env = memory_env(32.0);
+        if std::env::var("MTPLX_SYSTEM_MEMORY_SHED_FLOOR_BYTES").is_err()
+            && std::env::var("AION_MTPLX_SHED_FLOOR_GB").is_err()
+        {
+            assert!(env.contains(&(
+                "MTPLX_SYSTEM_MEMORY_SHED_FLOOR_BYTES".to_string(),
+                (3 * GIB / 2).to_string()
+            )));
+        }
+        if std::env::var("MTPLX_SESSION_BANK_MAX_BYTES").is_err()
+            && std::env::var("AION_MTPLX_SESSION_BANK_GB").is_err()
+        {
+            assert!(env.contains(&(
+                "MTPLX_SESSION_BANK_MAX_BYTES".to_string(),
+                (2 * GIB).to_string()
+            )));
+        }
+    }
 
     #[test]
     fn serve_args_serve_chat_and_embeddings_on_loopback() {
