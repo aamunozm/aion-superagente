@@ -48,6 +48,23 @@ pub async fn ensure() -> bool {
     ok
 }
 
+/// Supervisa el runtime local para siempre: lo asegura cada 15 s y, si cae (macOS puede
+/// matarlo por presión de memoria), lo relanza con espera exponencial (15 s → 5 min) para no
+/// entrar en un bucle de cargas de 17 GB que empeore la presión.
+pub async fn supervise() {
+    let mut backoff = 15u64;
+    loop {
+        if active().ensure_running().await {
+            backoff = 15;
+            tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+        } else {
+            tracing::warn!(reintento_s = backoff, "runtime local caído; reintentaré");
+            tokio::time::sleep(std::time::Duration::from_secs(backoff)).await;
+            backoff = (backoff * 2).min(300);
+        }
+    }
+}
+
 /// Apaga el runtime local activo (en el cierre limpio de AION).
 pub fn shutdown() {
     active().shutdown();

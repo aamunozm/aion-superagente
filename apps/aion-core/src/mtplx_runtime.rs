@@ -116,16 +116,29 @@ pub(crate) fn serve_args(chat: &str, embed: &str, port: &str) -> Vec<String> {
         "--no-stats-footer".into(),
         "--yes".into(),
     ];
-    // Equipos justos de RAM (p. ej. 32 GB con Inkling, 17 GB fijados): por defecto se admiten
-    // peticiones aunque haya que tirar de swap, en vez de rechazarlas (decisión de Ariel,
-    // dic-2026: mejor lento que sin respuesta). `AION_MTPLX_NO_SWAP` vuelve al modo estricto.
-    if std::env::var("AION_MTPLX_NO_SWAP").is_err() {
+    // SIN swap por defecto: MTPLX rechaza la petición antes que llevar el Mac a thrashing.
+    // Con --allow-swap por defecto, un modelo de 17 GB en un Mac de 32 GB provocó un reinicio
+    // de la sesión de macOS (WindowServer) por presión de memoria (dic-2026). Solo se activa a
+    // propósito con `AION_MTPLX_ALLOW_SWAP`, bajo tu responsabilidad.
+    if std::env::var("AION_MTPLX_ALLOW_SWAP").is_ok() {
         a.push("--allow-swap".into());
     }
-    // Caché KV cuantizada (q8 por defecto; `AION_MTPLX_KV_QUANT=q4|off`): menos RAM por token.
-    let kv = std::env::var("AION_MTPLX_KV_QUANT").unwrap_or_else(|_| "q8".into());
-    if matches!(kv.as_str(), "q8" | "q4") {
-        a.extend(["--kv-quant".into(), kv]);
+    // VENTANA DE CONTEXTO acotada (16k por defecto; `AION_MTPLX_CONTEXT`). Sin ella MTPLX planifica
+    // para la ventana completa del modelo (1M en Inkling): el plan de memoria queda
+    // «OVERCOMMITTED» y, bajo presión, MTPLX tira su caché de prefijos en cada petición → cada
+    // mensaje vuelve a procesar ~5k tokens (medido: 17,7 s). Con 16k la caché funciona y un
+    // turno con el mismo sistema baja a ~3,6 s. Los prompts de AION rondan los 5-6k tokens.
+    let ctx = std::env::var("AION_MTPLX_CONTEXT")
+        .ok()
+        .filter(|v| v.parse::<u32>().is_ok())
+        .unwrap_or_else(|| "16384".into());
+    a.extend(["--context-window".into(), ctx]);
+    // Caché KV cuantizada: SOLO a petición (`AION_MTPLX_KV_QUANT=q8|q4`). Inkling no la soporta
+    // (MTPLX la ignora con un aviso), así que no se activa por defecto.
+    if let Ok(kv) = std::env::var("AION_MTPLX_KV_QUANT") {
+        if matches!(kv.as_str(), "q8" | "q4") {
+            a.extend(["--kv-quant".into(), kv]);
+        }
     }
     // Los packs MTPLX traen cabezas MTP; los MLX genéricos solo corren en AR.
     if std::env::var("AION_MTPLX_NO_MTP").is_ok() {
@@ -137,7 +150,7 @@ pub(crate) fn serve_args(chat: &str, embed: &str, port: &str) -> Vec<String> {
 /// Asegura que haya un MTPLX escuchando. Idempotente. Devuelve `true` si quedó disponible.
 async fn ensure_running() -> bool {
     if is_up().await {
-        tracing::info!("MTPLX ya responde — reutilizo el servidor existente");
+        tracing::debug!("MTPLX ya responde — reutilizo el servidor existente");
         return true;
     }
     let bin = binary();
@@ -220,11 +233,17 @@ mod tests {
         assert!(s.contains("--embedding-model org/emb=org/emb"));
         assert!(s.contains("--host 127.0.0.1 --port 8000"));
         assert!(s.contains("--no-auth"));
-        if std::env::var("AION_MTPLX_NO_SWAP").is_err() {
-            assert!(s.contains("--allow-swap"));
+        if std::env::var("AION_MTPLX_ALLOW_SWAP").is_err() {
+            assert!(!s.contains("--allow-swap"), "el swap debe ser opt-in");
+        }
+        if std::env::var("AION_MTPLX_CONTEXT").is_err() {
+            assert!(s.contains("--context-window 16384"));
         }
         if std::env::var("AION_MTPLX_KV_QUANT").is_err() {
-            assert!(s.contains("--kv-quant q8"));
+            assert!(
+                !s.contains("--kv-quant"),
+                "la caché KV cuantizada es opt-in"
+            );
         }
     }
 }

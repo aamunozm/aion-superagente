@@ -34,7 +34,8 @@ Requisitos: macOS Apple Silicon (32 GB para Inkling) · MTPLX (`brew install you
 - Rust 2021, `lto = "thin"` en release. Formateo automático vía pre-commit hook — no commitees sin formatear.
 - Licencia dual MIT/Apache-2.0. Autor: Ariel Marquez <info@prontoclick.it>. Repo: prontoclick/aion.
 - El LLM es intercambiable tras el trait `LlmEngine` (`MtplxEngine` local; `OpenAiEngine` para APIs externas). `aion-core serve` arranca y supervisa `mtplx serve` en `127.0.0.1:8000` (`crates/aion-llm/src/mtplx.rs`, `apps/aion-core/src/mtplx_runtime.rs`).
-- Modelos = ids de repo de Hugging Face en la caché estándar (`~/.cache/huggingface/hub`); se gestionan en `apps/aion-core/src/local_models.rs`. Variables: `AION_LLM_URL`, `AION_LOCAL_MODEL`, `AION_EMBED_MODEL`, `AION_MTPLX_NO_SWAP`, `AION_MTPLX_KV_QUANT`.
+- Modelos = ids de repo de Hugging Face en la caché estándar (`~/.cache/huggingface/hub`); se gestionan en `apps/aion-core/src/local_models.rs`. Variables: `AION_LLM_URL`, `AION_LOCAL_MODEL`, `AION_EMBED_MODEL`, `AION_MTPLX_CONTEXT` (ventana, 16384 por defecto: sin ella MTPLX planifica 1M tokens y pierde la caché de prefijo), `AION_MTPLX_ALLOW_SWAP` (opt-in: con modelos grandes puede reiniciar la sesión de macOS), `AION_MTPLX_KV_QUANT` (opt-in; Inkling no lo soporta).
+- Caché de prefijo: el chat manda `[sistema ESTABLE, …historial, contexto del turno, último mensaje]` (`self_awareness_stable/turn` + `layout_messages` en `serve.rs`). No metas datos volátiles (hora, batería, memorias recuperadas) en la parte estable: rompen la caché y cada turno vuelve a procesar ~5k tokens. Los lazos autónomos usan `MtplxEngine::…background()` y ceden ante el chat.
 - Cambiar el modelo de embeddings obliga a re-embeber: `apps/aion-core/src/reembed.rs` lo hace solo al arrancar (sello `embed_model.txt`) o con `aion-core reembed --force` (con AION cerrado).
 
 ## Documentación viva

@@ -28,6 +28,78 @@ pub struct MtplxEngine {
     /// Penalización de repetición opcional (anti-bucle en respuestas cortas de voz).
     repetition_penalty: Option<f32>,
     top_p: Option<f32>,
+    /// Prioridad frente a otras peticiones al MISMO runtime (MTPLX atiende de una en una).
+    priority: Priority,
+}
+
+/// Prioridad de una petición al runtime local.
+///
+/// MTPLX sirve un solo modelo y procesa las peticiones en serie: un lazo autónomo de AION
+/// (diario, intenciones, reflexión…) con un prompt de miles de tokens deja en cola el mensaje
+/// del usuario durante decenas de segundos. Las peticiones `Background` ceden: esperan a que no
+/// haya ninguna `Foreground` en curso y, si llega una mientras generan, se CANCELAN (se suelta
+/// la conexión de streaming y MTPLX deja de generar) y devuelven [`PREEMPTED`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Priority {
+    /// Interactivo (chat, agente, visión): nunca espera a trabajo de fondo.
+    Foreground,
+    /// Trabajo autónomo: cede ante cualquier petición interactiva.
+    Background,
+}
+
+/// Error con el que termina una petición de fondo interrumpida por una interactiva.
+pub const PREEMPTED: &str = "petición de fondo cedida al chat (prioridad interactiva)";
+
+static FG_ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static FG_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn fg_notify() -> &'static tokio::sync::Notify {
+    static N: std::sync::OnceLock<tokio::sync::Notify> = std::sync::OnceLock::new();
+    N.get_or_init(tokio::sync::Notify::new)
+}
+
+/// Marca una petición interactiva en curso mientras vive; al entrar interrumpe las de fondo.
+struct ForegroundGuard;
+
+impl ForegroundGuard {
+    fn enter() -> Self {
+        use std::sync::atomic::Ordering::SeqCst;
+        FG_ACTIVE.fetch_add(1, SeqCst);
+        FG_EPOCH.fetch_add(1, SeqCst);
+        fg_notify().notify_waiters();
+        ForegroundGuard
+    }
+}
+
+impl Drop for ForegroundGuard {
+    fn drop(&mut self) {
+        FG_ACTIVE.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// ¿Hay alguna petición interactiva en curso?
+pub fn foreground_busy() -> bool {
+    FG_ACTIVE.load(std::sync::atomic::Ordering::SeqCst) > 0
+}
+
+/// Espera a que no haya peticiones interactivas en curso.
+async fn wait_foreground_idle() {
+    while foreground_busy() {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+}
+
+/// Se resuelve en cuanto empieza una petición interactiva posterior a `epoch`.
+async fn preempted_since(epoch: u64) {
+    loop {
+        let notified = fg_notify().notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if FG_EPOCH.load(std::sync::atomic::Ordering::SeqCst) != epoch {
+            return;
+        }
+        notified.await;
+    }
 }
 
 impl MtplxEngine {
@@ -51,6 +123,7 @@ impl MtplxEngine {
             http,
             repetition_penalty: None,
             top_p: None,
+            priority: Priority::Foreground,
         }
     }
 
@@ -73,6 +146,12 @@ impl MtplxEngine {
         Self::new(Self::base_url_from_env(), Self::local_model_from_env())
     }
 
+    /// Marca el motor como trabajo de FONDO: cede ante el chat (ver [`Priority`]).
+    pub fn background(mut self) -> Self {
+        self.priority = Priority::Background;
+        self
+    }
+
     /// Fija penalización de repetición + top_p (p. ej. para el modo voz).
     pub fn with_sampling(mut self, repetition_penalty: f32, top_p: f32) -> Self {
         self.repetition_penalty = Some(repetition_penalty);
@@ -91,7 +170,7 @@ impl MtplxEngine {
             "messages": [{ "role": "user", "content": "ok" }],
             "stream": false,
             "max_tokens": 1,
-            "chat_template_kwargs": { "enable_thinking": false },
+            "chat_template_kwargs": thinking_kwargs(false),
         });
         let _ = self
             .http
@@ -123,7 +202,7 @@ impl MtplxEngine {
             "messages": messages,
             "stream": stream,
             // Razonamiento on/off por petición (plantillas tipo Qwen/Inkling).
-            "chat_template_kwargs": { "enable_thinking": req.think },
+            "chat_template_kwargs": thinking_kwargs(req.think),
         });
         let obj = body.as_object_mut().expect("body es objeto");
         if let Some(t) = req.temperature {
@@ -153,7 +232,7 @@ impl MtplxEngine {
         let body = serde_json::json!({
             "model": self.model,
             "stream": false,
-            "chat_template_kwargs": { "enable_thinking": false },
+            "chat_template_kwargs": thinking_kwargs(false),
             "messages": [{
                 "role": "user",
                 "content": [
@@ -186,6 +265,16 @@ impl MtplxEngine {
             thinking: None,
         })
     }
+}
+
+/// Variables de plantilla que encienden/apagan el razonamiento. Cada familia usa la suya:
+/// Qwen lee `enable_thinking`; Inkling lee `reasoning_effort` (por defecto 0,9 = razona a
+/// fondo SIEMPRE, también ante un «hola»). Jinja ignora las que una plantilla no usa.
+fn thinking_kwargs(think: bool) -> serde_json::Value {
+    serde_json::json!({
+        "enable_thinking": think,
+        "reasoning_effort": if think { "medium" } else { "none" },
+    })
 }
 
 fn role_str(r: Role) -> &'static str {
@@ -262,13 +351,8 @@ async fn mtplx_failure(model: &str, resp: reqwest::Response) -> AionError {
     AionError::Llm(msg)
 }
 
-#[async_trait]
-impl LlmEngine for MtplxEngine {
-    fn id(&self) -> &str {
-        &self.id
-    }
-
-    async fn generate(&self, req: GenerateRequest) -> Result<Message> {
+impl MtplxEngine {
+    async fn generate_raw(&self, req: GenerateRequest) -> Result<Message> {
         let resp = self
             .http
             .post(self.url("chat/completions"))
@@ -294,7 +378,7 @@ impl LlmEngine for MtplxEngine {
         })
     }
 
-    async fn generate_stream(
+    async fn generate_stream_raw(
         &self,
         req: GenerateRequest,
         mut on_chunk: Box<dyn FnMut(StreamChunk) + Send>,
@@ -387,6 +471,78 @@ impl LlmEngine for MtplxEngine {
         Ok(())
     }
 
+    /// Genera por streaming y devuelve el mensaje completo (respuesta + razonamiento).
+    async fn collect_stream(&self, req: GenerateRequest) -> Result<Message> {
+        let acc = std::sync::Arc::new(std::sync::Mutex::new((String::new(), String::new())));
+        let acc2 = acc.clone();
+        self.generate_stream_raw(
+            req,
+            Box::new(move |chunk| {
+                let mut a = acc2.lock().unwrap_or_else(|e| e.into_inner());
+                match chunk {
+                    StreamChunk::Answer { text } => a.0.push_str(&text),
+                    StreamChunk::Thinking { text } => a.1.push_str(&text),
+                    StreamChunk::Done { .. } => {}
+                }
+            }),
+        )
+        .await?;
+        let (content, thinking) =
+            std::mem::take(&mut *acc.lock().unwrap_or_else(|e| e.into_inner()));
+        Ok(Message {
+            role: Role::Assistant,
+            content,
+            thinking: (!thinking.is_empty()).then_some(thinking),
+        })
+    }
+}
+
+#[async_trait]
+impl LlmEngine for MtplxEngine {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    async fn generate(&self, req: GenerateRequest) -> Result<Message> {
+        match self.priority {
+            Priority::Foreground => {
+                let _fg = ForegroundGuard::enter();
+                self.generate_raw(req).await
+            }
+            Priority::Background => {
+                wait_foreground_idle().await;
+                let epoch = FG_EPOCH.load(std::sync::atomic::Ordering::SeqCst);
+                tokio::select! {
+                    // En STREAMING: si se cancela, soltar la conexión hace que MTPLX deje de
+                    // generar (una petición no-streaming seguiría ocupándolo hasta terminar).
+                    r = self.collect_stream(req) => r,
+                    _ = preempted_since(epoch) => Err(AionError::Llm(PREEMPTED.into())),
+                }
+            }
+        }
+    }
+
+    async fn generate_stream(
+        &self,
+        req: GenerateRequest,
+        on_chunk: Box<dyn FnMut(StreamChunk) + Send>,
+    ) -> Result<()> {
+        match self.priority {
+            Priority::Foreground => {
+                let _fg = ForegroundGuard::enter();
+                self.generate_stream_raw(req, on_chunk).await
+            }
+            Priority::Background => {
+                wait_foreground_idle().await;
+                let epoch = FG_EPOCH.load(std::sync::atomic::Ordering::SeqCst);
+                tokio::select! {
+                    r = self.generate_stream_raw(req, on_chunk) => r,
+                    _ = preempted_since(epoch) => Err(AionError::Llm(PREEMPTED.into())),
+                }
+            }
+        }
+    }
+
     async fn health(&self) -> Result<()> {
         let resp = self
             .http
@@ -432,6 +588,17 @@ mod tests {
         };
         let body = e.build_body(&req, true);
         assert_eq!(body["chat_template_kwargs"]["enable_thinking"], true);
+        assert_eq!(body["chat_template_kwargs"]["reasoning_effort"], "medium");
+        let quiet = e.build_body(
+            &GenerateRequest {
+                messages: vec![Message::user("hola")],
+                think: false,
+                temperature: None,
+                max_tokens: None,
+            },
+            false,
+        );
+        assert_eq!(quiet["chat_template_kwargs"]["reasoning_effort"], "none");
         assert_eq!(body["stream"], true);
         assert_eq!(body["max_tokens"], 32);
         assert!((body["temperature"].as_f64().unwrap() - 0.7).abs() < 1e-6);
@@ -458,6 +625,29 @@ mod tests {
         assert!(stream_error(&oom).unwrap().contains("memoria"));
         let ok = serde_json::json!({ "choices": [{ "delta": { "content": "hola" } }] });
         assert!(stream_error(&ok).is_none());
+    }
+
+    #[tokio::test]
+    async fn foreground_preempts_background() {
+        let epoch = FG_EPOCH.load(std::sync::atomic::Ordering::SeqCst);
+        let waiter = tokio::spawn(preempted_since(epoch));
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(!waiter.is_finished(), "sin chat no hay cesión");
+        {
+            let _fg = ForegroundGuard::enter();
+            assert!(foreground_busy());
+            tokio::time::timeout(std::time::Duration::from_secs(1), waiter)
+                .await
+                .expect("el fondo debe enterarse de que llegó el chat")
+                .unwrap();
+        }
+        assert!(!foreground_busy());
+        // Una espera iniciada DESPUÉS del chat no se dispara por ese chat ya pasado.
+        let now = FG_EPOCH.load(std::sync::atomic::Ordering::SeqCst);
+        let later = tokio::spawn(preempted_since(now));
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(!later.is_finished());
+        later.abort();
     }
 
     #[test]

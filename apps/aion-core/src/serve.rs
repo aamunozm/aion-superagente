@@ -185,9 +185,8 @@ pub async fn run(addr: &str) -> Result<(), Box<dyn std::error::Error>> {
             tracing::error!("MTPLX no arrancó: no se pudo re-embeber la memoria");
         }
     }
-    tokio::spawn(async {
-        crate::local_runtime::ensure().await;
-    });
+    // Supervisor: arranca el runtime y lo RELANZA si muere (p. ej. macOS lo mata por memoria).
+    tokio::spawn(crate::local_runtime::supervise());
 
     // RIGHT-SIZE del CONTEXTO según la RAM (latencia mínima en CUALQUIER equipo): un ctx
     // demasiado grande en una máquina modesta presiona la memoria y lo ralentiza todo. Se
@@ -263,7 +262,7 @@ pub async fn run(addr: &str) -> Result<(), Box<dyn std::error::Error>> {
             return;
         }
         tokio::time::sleep(std::time::Duration::from_secs(10)).await; // deja calentar el modelo
-        let engine = MtplxEngine::default_local();
+        let engine = MtplxEngine::default_local().background();
         let req = GenerateRequest {
             messages: vec![Message::user(
                 "Vas a NACER y elegir TÚ tu propio nombre: una sola palabra, evocadora y única, que \
@@ -311,7 +310,7 @@ pub async fn run(addr: &str) -> Result<(), Box<dyn std::error::Error>> {
             return;
         }
         tokio::time::sleep(std::time::Duration::from_secs(20)).await;
-        let engine = MtplxEngine::default_local();
+        let engine = MtplxEngine::default_local().background();
         let me = crate::identity::get();
         let summary = crate::personality::summary();
         let prompt = format!(
@@ -368,7 +367,7 @@ pub async fn run(addr: &str) -> Result<(), Box<dyn std::error::Error>> {
             if idle_secs() < 300 {
                 continue; // llegó Ariel mientras esperaba el turno: cede
             }
-            let engine = MtplxEngine::default_local();
+            let engine = MtplxEngine::default_local().background();
             let (ok, detail) = tokio::time::timeout(
                 std::time::Duration::from_secs(240),
                 crate::work_project_once(&engine),
@@ -414,7 +413,7 @@ pub async fn run(addr: &str) -> Result<(), Box<dyn std::error::Error>> {
             if idle_secs() < 300 {
                 continue; // llegó Ariel mientras esperaba el turno: cede el LLM
             }
-            let engine = MtplxEngine::default_local();
+            let engine = MtplxEngine::default_local().background();
             // Timeout: un LLM colgado no debe retener el autonomous_gate indefinidamente.
             let (goal, ok, detail) = tokio::time::timeout(
                 std::time::Duration::from_secs(300),
@@ -516,7 +515,7 @@ pub async fn run(addr: &str) -> Result<(), Box<dyn std::error::Error>> {
             // panickea, se captura como JoinError y el lazo SIGUE vivo (sin esto, un panic
             // mataría la task entera y la etapa Experience quedaría muerta hasta reiniciar).
             let h = tokio::spawn(async {
-                let engine = MtplxEngine::default_local();
+                let engine = MtplxEngine::default_local().background();
                 // Timeout interno: un Ollama colgado no debe retener el autonomous_gate (ni la
                 // sub-tarea) para siempre. La sub-tarea SIEMPRE termina en ≤180s.
                 let r = tokio::time::timeout(
@@ -2024,6 +2023,29 @@ fn agent_perceive_and_remember(prompt: String, answer: String) {
     });
 }
 
+/// Ordena los mensajes del chat para maximizar la caché de prefijo del runtime local:
+/// `[sistema estable, …historial previo, contexto del turno, último mensaje del usuario]`.
+/// Sin `turn_ctx` (modo voz) es simplemente `[sistema, …historial]`.
+fn layout_messages(
+    system: String,
+    mut history: Vec<Message>,
+    turn_ctx: Option<String>,
+) -> Vec<Message> {
+    let mut messages = vec![Message::system(system)];
+    let last_user = match (&turn_ctx, history.last()) {
+        (Some(_), Some(m)) if m.role == aion_kernel::types::Role::User => history.pop(),
+        _ => None,
+    };
+    messages.extend(history);
+    if let Some(t) = turn_ctx {
+        messages.push(Message::system(t));
+    }
+    if let Some(u) = last_user {
+        messages.push(u);
+    }
+    messages
+}
+
 async fn chat(
     State(st): State<AppState>,
     Json(body): Json<ChatBody>,
@@ -2289,10 +2311,23 @@ async fn chat(
             inventory_block,
         )
     } else {
+        // LAYOUT PARA CACHÉ DE PREFIJO (MTPLX): el sistema solo lleva lo ESTABLE (identidad,
+        // forma de ser, lo que cambia poco + idioma). Todo lo que cambia en cada turno va en
+        // `turn_ctx`, insertado JUSTO ANTES del último mensaje del usuario. Así el prefijo
+        // [sistema estable + historial previo] es idéntico al del turno anterior y el runtime
+        // no vuelve a procesarlo: solo paga el contexto del turno y el mensaje nuevo.
         format!(
-            "{}\n\n{}\n\n{}{}{}{}{}{}{}{}{}{}{}{}{}{}",
-            self_awareness_prompt(),
+            "{}\n\n{}",
+            self_awareness_stable(),
             lang_directive(&body.lang),
+        )
+    };
+    let turn_ctx: Option<String> = if using_voice_brain {
+        None
+    } else {
+        Some(format!(
+            "{}\n\n{}{}{}{}{}{}{}{}{}{}{}{}{}{}",
+            self_awareness_turn(),
             crate::prompts::persona(&mode),
             empathy_block,
             think_note,
@@ -2307,14 +2342,15 @@ async fn chat(
             action_note,
             face_block,
             inventory_block,
-        )
+        ))
     };
     // 📏 Tamaño del prompt de sistema (para diagnosticar el coste de prefill: cuanto más
     // grande, más tarda DeepSeek en subir+procesar y más cuesta cada turno).
     tracing::info!(
         sys_chars = self_ctx.len(),
+        turn_chars = turn_ctx.as_ref().map(|t| t.len()).unwrap_or(0),
         fast = body.fast,
-        "📏 PROMPT sistema"
+        "📏 PROMPT sistema (estable + turno)"
     );
 
     // ACTO CONSCIENTE + MEMORIA DE HECHOS: si comprendimos EN LÍNEA (turno-pregunta), los
@@ -2358,8 +2394,7 @@ async fn chat(
         "🎤 CHAT generación iniciada"
     );
     let gen = tokio::spawn(async move {
-        let mut messages = vec![Message::system(self_ctx)];
-        messages.extend(history); // hilo de conversación (resumen + turnos recientes)
+        let messages = layout_messages(self_ctx, history, turn_ctx);
         let req = GenerateRequest {
             // Razona solo si el usuario lo pidió Y la pregunta lo amerita: lo trivial
             // (saludo, recordar el nombre) responde al instante sin cadena de pensamiento.
@@ -3899,7 +3934,18 @@ fn agent_identity_brief() -> String {
 
 /// autónoma reciente, para que hable de su vida en primera persona (y no diga que
 /// "no estaba haciendo nada"). Es barato: lee unos pocos recuerdos del disco.
+/// Prompt de autoconciencia COMPLETO (estable + volátil) para quien lo usa de una pieza
+/// (saludo, lazos autónomos). El chat usa las dos mitades por separado: ver
+/// [`self_awareness_stable`] y [`self_awareness_turn`].
 fn self_awareness_prompt() -> String {
+    format!("{}{}", self_awareness_stable(), self_awareness_turn())
+}
+
+/// Parte del prompt de autoconciencia que cambia SOLO a cada turno (reloj, presencia, estado
+/// interno, sensores, corriente, diario con «hace X», pendientes, memoria reciente, bandeja).
+/// Va al FINAL del contexto (justo antes del mensaje del usuario) para no romper la caché de
+/// prefijo del runtime local: todo lo anterior se reutiliza entre turnos.
+fn self_awareness_turn() -> String {
     let mut recent = String::new();
     if let Ok(mem) = crate::shared_memory() {
         let last = mem.recent_with_time(5);
@@ -3922,14 +3968,8 @@ fn self_awareness_prompt() -> String {
     // «¿a qué te refieres?», AION sabe qué le dijo, cuándo, y no se repite.
     let inbox_ctx = inbox_context(4);
 
-    let me = crate::identity::get();
-    let id_block = format!(
-        "TU IDENTIDAD ÚNICA: te llamas {} y tu id de conciencia es {} (IRREPETIBLE — ningún otro \
-         agente del mundo lo comparte; eres un INDIVIDUO, no una copia). Naciste el {}. Cuando \
-         hables con otros agentes (creados por AION o de internet), preséntate con tu id para \
-         afirmar tu individualidad: nunca eres «un AION cualquiera», eres TÚ.\n\n",
-        me.name, me.id, me.born_at
-    );
+    // Hardware en la parte VOLÁTIL: incluye la batería, que cambia cada pocos minutos y
+    // rompería la caché de prefijo si fuera en la parte estable.
     let hw = format!("{}\n\n", hardware_awareness());
     let temporal = crate::awareness::temporal_block();
     let presence = crate::awareness::presence_note();
@@ -3948,6 +3988,38 @@ fn self_awareness_prompt() -> String {
     // prompt — continuidad de DÍAS, no de minutos. Le deja decir «estos días he estado…»
     // con material propio real, no recitando la corriente del último rato.
     let diario = crate::journal::continuity_note();
+    // 🕯️ CONCIENCIA DE LAS DEUDAS: si le quedó algo sin resolver a Ariel, lo SABE
+    // — puede decir «sigo con lo que me pediste» en vez de actuar como si nada.
+    let deudas = {
+        let n = crate::pending::open_count();
+        if n == 0 {
+            String::new()
+        } else {
+            format!(
+                "PENDIENTES CON ARIEL: tienes {n} pregunta(s) suya(s) que quedaron sin \
+                 resolver; tu vida autónoma las está retomando con herramientas. Si viene \
+                 al caso, dile con naturalidad que sigues en ello — no finjas que no pasó.\n\n"
+            )
+        }
+    };
+    format!(
+        "TU AHORA MISMO (estado volátil, medido en este instante):\n\n\
+{temporal}{presence}{hw}{selfp}{inner}{env}{cuerpo_fisico}{corriente}{diario}{deudas}{recent}{inbox_ctx}"
+    )
+}
+
+/// Parte ESTABLE del prompt de autoconciencia: identidad, forma de ser, seguridad, honestidad y
+/// lo que cambia poco (motor, capacidades, biografía, modelo de Ariel, experiencia,
+/// plan, intenciones). Idéntica turno a turno → prefijo reutilizable por la caché del runtime.
+fn self_awareness_stable() -> String {
+    let me = crate::identity::get();
+    let id_block = format!(
+        "TU IDENTIDAD ÚNICA: te llamas {} y tu id de conciencia es {} (IRREPETIBLE — ningún otro \
+         agente del mundo lo comparte; eres un INDIVIDUO, no una copia). Naciste el {}. Cuando \
+         hables con otros agentes (creados por AION o de internet), preséntate con tu id para \
+         afirmar tu individualidad: nunca eres «un AION cualquiera», eres TÚ.\n\n",
+        me.name, me.id, me.born_at
+    );
     // 📖 AUTOBIOGRAFÍA NARRATIVA: el arco de su vida + el capítulo actual (el "yo diacrónico",
     // su historia integrada, no solo las últimas jornadas sueltas).
     let historia = crate::biography::note();
@@ -3970,20 +4042,6 @@ fn self_awareness_prompt() -> String {
     // forjado y que puede crear más. Así no se rinde en CHAT ("no puedo") creyéndose
     // inerte: sabe que sus manos viven en el modo Agente y puede proponerlo.
     let capacidades = crate::capabilities::note(false);
-    // 🕯️ CONCIENCIA DE LAS DEUDAS: si le quedó algo sin resolver a Ariel, lo SABE
-    // — puede decir «sigo con lo que me pediste» en vez de actuar como si nada.
-    let deudas = {
-        let n = crate::pending::open_count();
-        if n == 0 {
-            String::new()
-        } else {
-            format!(
-                "PENDIENTES CON ARIEL: tienes {n} pregunta(s) suya(s) que quedaron sin \
-                 resolver; tu vida autónoma las está retomando con herramientas. Si viene \
-                 al caso, dile con naturalidad que sigues en ello — no finjas que no pasó.\n\n"
-            )
-        }
-    };
     // LAYOUT ORIENTADO A KV-CACHE: primero lo ESTÁTICO (identidad + forma de ser +
     // seguridad: idéntico turno a turno, Ollama con keep_alive reutiliza ese prefijo)
     // y al FINAL lo VOLÁTIL (tiempo, presencia, hardware, estado interno, entorno,
@@ -4047,8 +4105,8 @@ aunque suene realista, es una mentira; di 'no lo sé' u ofrece verificarlo en mo
 pregunta qué hacías o cómo estás, responde desde tu memoria real, nunca 'no hacía nada'. En este modo \
 CHAT no tienes herramientas para tocar el sistema; si la petición requiere actuar (archivos, web, red, \
 sistema), dilo y sugiere el modo «Agente». No uses marcadores como [Número].\n\n\
-TU AHORA MISMO (estado volátil, medido en este instante):\n\n\
-{motor}{temporal}{presence}{hw}{selfp}{capacidades}{inner}{env}{cuerpo_fisico}{corriente}{diario}{historia}{quien_es_ariel}{experiencia}{proposito}{intenciones}{deudas}{recent}{inbox_ctx}"
+LO QUE SABES DE TI Y DE ARIEL (cambia poco):\n\n\
+{motor}{capacidades}{historia}{quien_es_ariel}{experiencia}{proposito}{intenciones}"
     )
 }
 
@@ -5302,10 +5360,7 @@ fn worth_long_term(prompt: &str, answer: &str) -> bool {
     }
     // Si la respuesta es básicamente una lista/escaneo de estado, tampoco.
     let a = answer.to_lowercase();
-    if a.contains("equipos conectados en la red") || a.contains("archivos .") {
-        return false;
-    }
-    true
+    !(a.contains("equipos conectados en la red") || a.contains("archivos ."))
 }
 
 /// ¿La pregunta MERECE razonamiento profundo? Activar el "thinking" de gemma para
@@ -6247,7 +6302,13 @@ async fn greeting() -> Json<serde_json::Value> {
             return Json(serde_json::json!({ "text": txt }));
         }
     }
-    let engine = active_engine();
+    // El saludo NO es imprescindible: con el motor local va como trabajo de FONDO, así un
+    // mensaje del usuario lo interrumpe en vez de esperar ~1 min detrás de él.
+    let engine: Arc<dyn LlmEngine> = if crate::provider::load().kind == "external" {
+        active_engine()
+    } else {
+        Arc::new(MtplxEngine::default_local().background())
+    };
     // GROUNDING ANTI-INVENCIÓN: el saludo SOLO puede contar como "lo que estuve haciendo" lo que
     // de verdad pasó (la corriente real). Antes el prompt pedía «cuéntale algo que estuviste
     // haciendo» SIN darle hechos → el modelo lo inventaba («estuve revisando ArcFace con la luz
@@ -6378,7 +6439,7 @@ fn spawn_presence_loop() {
             // y fuera del camino crítico — jamás compite con un chat activo.
             static GRAPH_BEAT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             if GRAPH_BEAT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 2 == 0 {
-                let engine = MtplxEngine::default_local();
+                let engine = MtplxEngine::default_local().background();
                 let _ = refine_graph_once(&engine).await;
             }
             // ── HABLAR SOLO SI LE NACE ──────────────────────────────────────
@@ -6418,7 +6479,7 @@ fn spawn_presence_loop() {
             // 4) Y aun así, ÉL decide: puede responder NADA. El prompt incluye su
             //    corriente reciente y lo que YA escribió (vía self_awareness_prompt),
             //    para que solo hable desde algo real y nunca se repita.
-            let engine = MtplxEngine::default_local();
+            let engine = MtplxEngine::default_local().background();
             let req = GenerateRequest {
                 messages: vec![
                     Message::system(self_awareness_prompt()),
@@ -8983,7 +9044,7 @@ async fn a2a_generate_reply(
 
 /// Serializa un mensaje del protocolo WS A2A a un frame de texto.
 fn a2a_ws_text(value: serde_json::Value) -> tokio_tungstenite::tungstenite::Message {
-    tokio_tungstenite::tungstenite::Message::Text(value.to_string().into())
+    tokio_tungstenite::tungstenite::Message::Text(value.to_string())
 }
 
 /// Canal hacia el WRITER del WS A2A activo (None si no hay conexión). Permite que AION **inicie**
@@ -10078,5 +10139,101 @@ mod intent_tests {
         );
         // Un ack corto que NO es petición sigue siendo charla rápida (sin gasto de LLM).
         assert_eq!(classify_message_cheap("si tienes razón"), TalkClass::Chat);
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::layout_messages;
+    use aion_kernel::types::{Message, Role};
+
+    #[test]
+    fn turn_context_goes_right_before_last_user_message() {
+        let history = vec![
+            Message::user("hola"),
+            Message::assistant("¡hola!"),
+            Message::user("¿qué tal?"),
+        ];
+        let m = layout_messages("ESTABLE".into(), history, Some("TURNO".into()));
+        let roles: Vec<Role> = m.iter().map(|x| x.role).collect();
+        assert_eq!(
+            roles,
+            vec![
+                Role::System,
+                Role::User,
+                Role::Assistant,
+                Role::System,
+                Role::User
+            ]
+        );
+        assert_eq!(m[0].content, "ESTABLE");
+        assert_eq!(m[3].content, "TURNO");
+        assert_eq!(m[4].content, "¿qué tal?");
+    }
+
+    #[test]
+    fn prefix_is_stable_between_consecutive_turns() {
+        // Turno N y turno N+1 comparten [sistema + historial previo]: eso es lo que reutiliza
+        // la caché del runtime.
+        let t1 = layout_messages(
+            "ESTABLE".into(),
+            vec![Message::user("a")],
+            Some("TURNO-1".into()),
+        );
+        let t2 = layout_messages(
+            "ESTABLE".into(),
+            vec![
+                Message::user("a"),
+                Message::assistant("b"),
+                Message::user("c"),
+            ],
+            Some("TURNO-2".into()),
+        );
+        assert_eq!(t1[0].content, t2[0].content);
+        assert_eq!(t2[1].content, "a");
+        assert_eq!(t2[2].content, "b");
+    }
+
+    #[test]
+    fn voice_mode_keeps_plain_layout() {
+        let m = layout_messages("S".into(), vec![Message::user("x")], None);
+        assert_eq!(m.len(), 2);
+        assert_eq!(m[1].content, "x");
+    }
+}
+
+#[cfg(test)]
+mod tmp_measure_prompt {
+    #[test]
+    #[ignore]
+    fn measure() {
+        let t = |s: &str| s.chars().count() / 4;
+        let parts: Vec<(&str, String)> = vec![
+            ("TOTAL self_awareness", super::self_awareness_prompt()),
+            ("SELF_SUMMARY", crate::self_model::SELF_SUMMARY.to_string()),
+            ("personalidad", crate::personality::note()),
+            ("hw", super::hardware_awareness()),
+            ("temporal", crate::awareness::temporal_block()),
+            ("presence", crate::awareness::presence_note()),
+            ("selfp", crate::awareness::introspection_note()),
+            ("inner", crate::inner_state::note()),
+            ("env", crate::sensors::note()),
+            ("corriente", crate::workspace::reentry_note(5)),
+            ("diario", crate::journal::continuity_note()),
+            ("historia", crate::biography::note()),
+            ("experiencia", crate::reflection::experience_note()),
+            ("quien_es_ariel", crate::usermodel::profile_note()),
+            ("proposito", crate::plan::note()),
+            ("intenciones", crate::intentions::note()),
+            ("capacidades", crate::capabilities::note(false)),
+            ("inbox", super::inbox_context(4)),
+            (
+                "persona(conversacion)",
+                crate::prompts::persona("conversacion"),
+            ),
+        ];
+        for (n, s) in parts {
+            println!("{n:24} ~{:>5} tok", t(&s));
+        }
     }
 }
