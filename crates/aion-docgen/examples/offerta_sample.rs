@@ -121,6 +121,9 @@ async fn main() {
 
         acceptance: "Per accettazione dell'offerta (primo mese **€ 300,00**, poi **€ 200,00/mese** dal secondo mese, IVA esclusa — senza vincolo di durata):".into(),
         closing: "Cordiali saluti,".into(),
+        doc_number: "PREV-2026-001".into(),
+        doc_date: "1 dicembre 2026".into(),
+        offer_total_anchor: String::new(),
     };
 
     // La MISMA oferta, renderizada en CADA estilo de la galería → muchos looks distintos.
