@@ -17,7 +17,7 @@
 
 use aion_kernel::traits::{GenerateRequest, LlmEngine};
 use aion_kernel::types::Message;
-use aion_llm::OllamaEngine;
+use aion_llm::MtplxEngine;
 use serde::{Deserialize, Serialize};
 use std::sync::Mutex;
 
@@ -132,7 +132,7 @@ pub fn profile_note() -> String {
 }
 
 async fn embed(text: &str) -> Vec<f32> {
-    aion_memory::OllamaEmbedder::default_local()
+    aion_memory::LocalEmbedder::default_local()
         .embed(text)
         .await
         .unwrap_or_default()
@@ -147,7 +147,7 @@ enum Verdict {
 
 /// ¿Dos hechos sobre Ariel se CONTRADICEN? (p. ej. «prefiere Rust» vs «prefiere Go»). Una sola
 /// pregunta SI/NO. Ante fallo del modelo, `false`: el peor caso es un duplicado, no una pérdida.
-async fn contradicts(engine: &OllamaEngine, a: &str, b: &str) -> bool {
+async fn contradicts(engine: &MtplxEngine, a: &str, b: &str) -> bool {
     let req = GenerateRequest {
         messages: vec![
             Message::system(
@@ -180,7 +180,7 @@ async fn govern(
     items: &[Fact],
     cand_emb: &[f32],
     candidate: &str,
-    engine: &OllamaEngine,
+    engine: &MtplxEngine,
 ) -> Verdict {
     if cand_emb.is_empty() {
         return Verdict::Insert;
@@ -356,7 +356,7 @@ async fn gather_about_ariel() -> String {
 /// **UN ciclo de destilación del modelo de Ariel.** Mira los micromomentos recientes, pide al
 /// modelo local UN hecho durable sobre Ariel (o «NINGUNO»), lo pasa por las guardas y lo
 /// consolida/refuerza/reemplaza. Decae lo viejo. Devuelve `(hubo_cambio, detalle)`.
-pub async fn distill_once(engine: &OllamaEngine) -> (bool, String) {
+pub async fn distill_once(engine: &MtplxEngine) -> (bool, String) {
     let now = chrono::Utc::now().timestamp();
     let mut items = all();
     let (pruned, changed) = decay_prune_inplace(&mut items, now);

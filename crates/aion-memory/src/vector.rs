@@ -10,7 +10,7 @@
 //! Los campos `fitness`/`access_count` preparan la memoria darwiniana (F4).
 
 use crate::cosine;
-use crate::embedder::OllamaEmbedder;
+use crate::embedder::LocalEmbedder;
 use aion_kernel::traits::{MemoryHit, MemoryStore};
 use aion_kernel::{AionError, Result};
 use async_trait::async_trait;
@@ -233,7 +233,7 @@ fn may_supersede(new_imp: f32, new_origin: &str, old_imp: f32, old_origin: &str)
 /// Memoria vectorial: embeddings + recuperación por coseno, con persistencia opcional.
 ///
 /// El embedder es un [`aion_kernel::Embedder`] cualquiera (no Ollama fijo): cambia el
-/// backend de embeddings y la memoria lo usa sin cambios. Por defecto OllamaEmbedder+BGE-M3.
+/// backend de embeddings y la memoria lo usa sin cambios. Por defecto LocalEmbedder (MTPLX + Qwen3-Embedding).
 pub struct VectorMemory {
     embedder: Box<dyn aion_kernel::Embedder>,
     records: Mutex<Vec<MemoryRecord>>,
@@ -252,7 +252,7 @@ impl VectorMemory {
 
     /// Memoria efímera con valores por defecto (localhost + BGE-M3 vía Ollama).
     pub fn default_local() -> Self {
-        Self::new(OllamaEmbedder::default_local())
+        Self::new(LocalEmbedder::default_local())
     }
 
     /// Memoria persistente: carga los recuerdos previos del archivo JSONL si existe.
@@ -271,7 +271,7 @@ impl VectorMemory {
 
     /// Persistente con valores por defecto.
     pub fn persistent_local(path: impl Into<PathBuf>) -> Result<Self> {
-        Self::persistent(OllamaEmbedder::default_local(), path)
+        Self::persistent(LocalEmbedder::default_local(), path)
     }
 
     pub fn len(&self) -> usize {
@@ -1565,7 +1565,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("aion-mem-{}.jsonl", Uuid::new_v4()));
         let r = rec(vec![1.0, 0.0], 0.5, 0);
         std::fs::write(&path, serde_json::to_string(&r).unwrap() + "\n").unwrap();
-        let mem = VectorMemory::persistent(OllamaEmbedder::default_local(), &path).unwrap();
+        let mem = VectorMemory::persistent(LocalEmbedder::default_local(), &path).unwrap();
         assert_eq!(mem.len(), 1);
 
         // clear(): vacía RAM y borra el archivo.
@@ -1655,7 +1655,7 @@ mod tests {
             ),
         )
         .unwrap();
-        let mem = VectorMemory::persistent(OllamaEmbedder::default_local(), &path).unwrap();
+        let mem = VectorMemory::persistent(LocalEmbedder::default_local(), &path).unwrap();
         assert_eq!(mem.len(), 2);
 
         // Borra uno; los ids inexistentes se ignoran (no cuentan).
@@ -1664,7 +1664,7 @@ mod tests {
         assert_eq!(mem.len(), 1);
 
         // Persistió en disco: una memoria nueva sobre el mismo archivo ya no ve el borrado…
-        let mem2 = VectorMemory::persistent(OllamaEmbedder::default_local(), &path).unwrap();
+        let mem2 = VectorMemory::persistent(LocalEmbedder::default_local(), &path).unwrap();
         assert_eq!(mem2.len(), 1);
         assert!(mem2.recent_with_ids(10).iter().all(|(id, _)| *id != a.id));
         // …y la arista colgante hacia a fue saneada en el superviviente b.

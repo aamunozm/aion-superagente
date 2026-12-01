@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Compila AION como .app UNIVERSAL (arm64 + x86_64) → cubre Mac Silicon y Mac Intel
 # en un solo bundle. Crea sidecars universales con `lipo` y construye con el target
-# universal-apple-darwin. El runtime Ollama ya es universal (vendor-ollama-runtime.sh).
+# universal-apple-darwin. El runtime LLM local (MTPLX) no se empaqueta: se instala con
+# `brew install youssofal/mtplx/mtplx` y lo arranca aion-core.
 set -euo pipefail
 cd "$(dirname "$0")/../.."   # raíz del repo
 source "$HOME/.cargo/env" 2>/dev/null || true
@@ -50,16 +51,7 @@ else
   echo "==> AVISO: swiftc no disponible; face-probe NO se compila (la cara quedará inactiva)"
 fi
 
-echo "==> verificando runtime Ollama vendorizado (binario + RUNNER llama-server + dylibs)"
-# OJO (auditoría 2026-06-25): no basta con que exista `ollama` — Ollama 0.30.x NO sirve modelos
-# sin su runner `llama-server` (+ las dylib de ggml/llama). Si faltaba, el bundle empaquetaba un
-# runtime que daba 500 en TODA inferencia local (chat local Y embeddings/RAG). Exigimos el runner.
-OLLAMA_RT=apps/desktop/src-tauri/ollama-runtime
-if [[ ! -x "$OLLAMA_RT/ollama" || ! -x "$OLLAMA_RT/llama-server" ]]; then
-  echo "   runtime incompleto (falta ollama o llama-server) → re-vendorizando…"
-  bash apps/desktop/scripts/vendor-ollama-runtime.sh
-fi
-[[ -x "$OLLAMA_RT/llama-server" ]] || { echo "ERROR: falta el runner llama-server en $OLLAMA_RT" >&2; exit 1; }
+command -v mtplx >/dev/null || echo "==> AVISO: MTPLX no instalado en este Mac (brew install youssofal/mtplx/mtplx); la app lo necesita para la IA local"
 
 echo "==> construyendo .app UNIVERSAL"
 cd apps/desktop

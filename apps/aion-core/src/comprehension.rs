@@ -252,7 +252,7 @@ pub async fn comprehend(prompt: &str, grounding: &str, background: &str) -> Opti
     };
 
     // SIEMPRE local: privado y barato, aunque el chat principal sea cloud.
-    let engine = aion_llm::OllamaEngine::default_local();
+    let engine = aion_llm::MtplxEngine::default_local();
     // TIMEOUT DURO: la comprensión usa el mismo 12B que el chat. Bajo presión de RAM el
     // modelo se evacúa entre turnos y una carga en frío puede costar ~13s. En el camino de
     // PREGUNTA esto bloquea la respuesta, así que si tarda demasiado preferimos seguir SIN

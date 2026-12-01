@@ -8,7 +8,7 @@
 //! contenido: puentean a los pasajes de la Biblioteca (`chunk_ids`) y a los recuerdos
 //! (`memory_ids`). Persistencia JSONL (`graph.jsonl`) con escritura atómica.
 
-use aion_memory::{cosine, OllamaEmbedder};
+use aion_memory::{cosine, LocalEmbedder};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -149,9 +149,9 @@ pub trait ConceptEmbedder: Send + Sync {
 }
 
 #[async_trait::async_trait]
-impl ConceptEmbedder for OllamaEmbedder {
+impl ConceptEmbedder for LocalEmbedder {
     async fn embed(&self, text: &str) -> Result<Vec<f32>, String> {
-        OllamaEmbedder::embed(self, text)
+        LocalEmbedder::embed(self, text)
             .await
             .map_err(|e| e.to_string())
     }

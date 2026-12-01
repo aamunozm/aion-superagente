@@ -17,7 +17,7 @@
 
 use aion_kernel::traits::{GenerateRequest, LlmEngine, MemoryStore};
 use aion_kernel::types::Message;
-use aion_llm::OllamaEngine;
+use aion_llm::MtplxEngine;
 use serde::{Deserialize, Serialize};
 use std::sync::Mutex;
 
@@ -143,7 +143,7 @@ fn estimate_salience(text: &str) -> f32 {
 /// Embebe un texto con el modelo local (BGE-M3). Vacío si Ollama no responde (fail-soft:
 /// el episodio se guarda igual, recuperable luego por filtro léxico/temporal).
 async fn embed(text: &str) -> Vec<f32> {
-    aion_memory::OllamaEmbedder::default_local()
+    aion_memory::LocalEmbedder::default_local()
         .embed(text)
         .await
         .unwrap_or_default()
@@ -426,7 +426,7 @@ fn mark_consolidated(ids: &[String]) {
 /// "Experience"). Así un detalle que se repite deja de ser un episodio efímero y pasa a ser
 /// conocimiento estable que entra al prompt en cada turno. Corre en idle (background). Cierra
 /// el lazo Storage→Reflection→Experience que pedía Ariel. Devuelve `(hubo_cambio, detalle)`.
-pub async fn consolidate_once(engine: &OllamaEngine) -> (bool, String) {
+pub async fn consolidate_once(engine: &MtplxEngine) -> (bool, String) {
     let Some(cluster) = recurring_clusters().into_iter().max_by_key(|c| c.len()) else {
         return (false, String::new()); // nada recurrente aún
     };

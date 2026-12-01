@@ -158,7 +158,7 @@ pub async fn hydrate_relevant(host: &WasmSkillHost, task: &str, k: usize) -> usi
     if records.len() <= HYDRATE_FLOOR.max(k) {
         return load_all(host); // pocas skills: filtrar no compensa el coste de embeber
     }
-    let embedder = aion_memory::OllamaEmbedder::default_local();
+    let embedder = aion_memory::LocalEmbedder::default_local();
     let Ok(q) = embedder.embed(task).await else {
         return load_all(host);
     };

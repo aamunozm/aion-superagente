@@ -2,15 +2,16 @@
 //!
 //! Capa de inferencia LLM de AION. Implementa el trait [`aion_kernel::LlmEngine`].
 //!
-//! - F1: [`OllamaEngine`] — reusa el modelo `gemma4-reason` (Gemma 4 12B abliterated)
-//!   servido por Ollama en `:11434`. Soporta razonamiento (thinking) en streaming.
-//! - F2: `MistralRsEngine` (embebido) — pendiente.
-//! - F6: motores móviles (MLX/Candle) — pendiente.
+//! - [`MtplxEngine`] — runtime LOCAL: MTPLX (MLX + multi-token prediction) en `:8000`,
+//!   modelo Inkling 2 Mini Uncensored (texto + visión). Razonamiento en streaming.
+//! - [`OpenAiEngine`] — APIs externas OpenAI-compatibles (opcional, con redacción de PII).
 
-mod ollama;
+mod mtplx;
 mod openai;
 
-pub use ollama::OllamaEngine;
+pub use mtplx::{
+    MtplxEngine, DEFAULT_BASE_URL as MTPLX_DEFAULT_URL, DEFAULT_MODEL as MTPLX_DEFAULT_MODEL,
+};
 pub use openai::OpenAiEngine;
 
 /// Extrae la siguiente línea COMPLETA (hasta `\n`) de un búfer de bytes de streaming,

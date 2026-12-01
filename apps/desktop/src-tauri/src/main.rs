@@ -1,25 +1,23 @@
 //! Shell de escritorio de AION (Tauri v2).
 //!
 //! Arranca TODO el backend automáticamente al abrir la app y lo detiene al cerrar.
-//! Un solo doble-clic, sin terminal y **sin instalar nada** (ni Docker ni Ollama):
+//! Un solo doble-clic, sin terminal:
 //!
-//! 1. **Motor LLM Ollama EMBEBIDO** — runtime portátil vendorizado en
-//!    `Resources/ollama-runtime/` (binario universal arm64+x86_64 → Mac Silicon e
-//!    Intel). Se lanza en un puerto PRIVADO para no chocar con un Ollama externo.
+//! 1. **Modelos** — `aion-core models-ensure` descarga (si faltan) el modelo de chat y el de
+//!    embeddings a la caché de MTPLX.
 //! 2. **Control-plane** (auth/licencias) como sidecar.
-//! 3. **Núcleo** (chat/agente/memoria) como sidecar, apuntando al Ollama embebido.
+//! 3. **Núcleo** (chat/agente/memoria) como sidecar. El núcleo arranca y supervisa el runtime
+//!    LOCAL **MTPLX** (`mtplx serve` en `127.0.0.1:8000`, Apple Silicon; requiere
+//!    `brew install youssofal/mtplx/mtplx`) y apunta su PID en `mtplx.pid` para que este
+//!    shell lo termine al salir aunque el núcleo muera sin apagado limpio.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::process::Child as StdChild;
 use std::sync::Mutex;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Manager, RunEvent, WindowEvent};
 use tauri_plugin_shell::process::CommandChild;
 use tauri_plugin_shell::ShellExt;
-
-/// Puerto privado del Ollama embebido (poco común, evita choques con :11434).
-const OLLAMA_HOST: &str = "127.0.0.1:11919";
 
 /// Muestra (y enfoca) la ventana principal desde la bandeja o el icono del Dock.
 /// En macOS restaura el icono del Dock (política Regular), que ocultamos al cerrar.
@@ -38,8 +36,6 @@ fn show_main(app: &tauri::AppHandle) {
 struct Sidecars {
     /// Sidecars Tauri (núcleo + control-plane).
     tauri: Mutex<Vec<CommandChild>>,
-    /// Ollama embebido (proceso del sistema lanzado desde el recurso).
-    ollama: Mutex<Option<StdChild>>,
 }
 
 /// Carpeta de DATOS de AION (la MISMA que usa `aion-core::app_data_dir`). Todo lo que AION genera
@@ -65,81 +61,9 @@ fn main() {
         .plugin(tauri_plugin_shell::init())
         .manage(Sidecars::default())
         .setup(|app| {
-            let ollama_url = format!("http://{OLLAMA_HOST}");
-
-            // 1) Motor LLM: Ollama EMBEBIDO desde Resources/ollama-runtime/.
-            //    No es un sidecar Tauri porque necesita a su runner (llama-server +
-            //    librerías nativas) como vecinos en la MISMA carpeta.
-            let ollama_rel = if cfg!(windows) {
-                "ollama-runtime/ollama.exe"
-            } else {
-                "ollama-runtime/ollama"
-            };
-            match app
-                .path()
-                .resolve(ollama_rel, tauri::path::BaseDirectory::Resource)
-            {
-                Ok(ollama_bin) => {
-                    // Los MODELOS se descargan DENTRO de la carpeta de datos de AION (no en
-                    // ~/.ollama), para que al borrar AION (o hacer «reinicio de fábrica») no quede
-                    // nada en el equipo. Autocontención total.
-                    let models_dir = aion_data_dir().map(|d| d.join("ollama-models"));
-                    if let Some(md) = &models_dir {
-                        let _ = std::fs::create_dir_all(md);
-                    }
-                    let mut ollama_cmd = std::process::Command::new(&ollama_bin);
-                    ollama_cmd
-                        .arg("serve")
-                        .env("OLLAMA_HOST", OLLAMA_HOST)
-                        // VELOCIDAD/MEMORIA sin perder calidad: flash-attention ON y la caché
-                        // KV en q8_0 (la mitad de memoria, un poco más rápido, calidad ~igual).
-                        .env("OLLAMA_FLASH_ATTENTION", "1")
-                        .env("OLLAMA_KV_CACHE_TYPE", "q8_0");
-                    if let Some(md) = &models_dir {
-                        ollama_cmd.env("OLLAMA_MODELS", md);
-                    }
-                    // Unix: nuevo grupo de procesos (pgid = pid de ollama) para poder
-                    // matar a ollama Y a sus runners llama-server de una sola vez.
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::process::CommandExt;
-                        ollama_cmd.process_group(0);
-                    }
-                    // Windows: SIN ventana de consola. Sin esto, ollama (y sus runners
-                    // llama-server) heredan una consola y aparece una terminal negra.
-                    #[cfg(windows)]
-                    {
-                        use std::os::windows::process::CommandExt;
-                        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-                        ollama_cmd.creation_flags(CREATE_NO_WINDOW);
-                    }
-                    match ollama_cmd.spawn() {
-                        Ok(child) => {
-                            *app.state::<Sidecars>().ollama.lock().unwrap() = Some(child);
-                            // Bootstrap de modelos en primer arranque (segundo plano,
-                            // MULTIPLATAFORMA): el núcleo asegura los modelos con el
-                            // binario ollama embebido. Idempotente si ya existen.
-                            if let Ok(modelfile) = app.path().resolve(
-                                "bootstrap/Modelfile.aion",
-                                tauri::path::BaseDirectory::Resource,
-                            ) {
-                                if let Ok(cmd) = app.shell().sidecar("aion-core") {
-                                    let _ = cmd
-                                        .args(["models-ensure"])
-                                        .env("OLLAMA_HOST", OLLAMA_HOST)
-                                        .env(
-                                            "AION_OLLAMA_BIN",
-                                            ollama_bin.to_string_lossy().as_ref(),
-                                        )
-                                        .env("AION_MODELFILE", modelfile.to_string_lossy().as_ref())
-                                        .spawn();
-                                }
-                            }
-                        }
-                        Err(e) => eprintln!("AION: no se pudo lanzar Ollama embebido: {e}"),
-                    }
-                }
-                Err(e) => eprintln!("AION: no encuentro ollama-runtime en Resources: {e}"),
+            // 1) Modelos locales: descarga en segundo plano lo que falte (idempotente).
+            if let Ok(cmd) = app.shell().sidecar("aion-core") {
+                let _ = cmd.args(["models-ensure"]).spawn();
             }
 
             let mut tauri_children = Vec::new();
@@ -153,12 +77,9 @@ fn main() {
                 Err(e) => eprintln!("AION: sidecar control-plane no encontrado: {e}"),
             }
 
-            // 3) Núcleo (chat/agente/memoria) en :8765, apuntando al Ollama embebido.
+            // 3) Núcleo (chat/agente/memoria) en :8765; arranca y supervisa MTPLX.
             match app.shell().sidecar("aion-core") {
-                Ok(cmd) => match cmd
-                    .args(["serve", "127.0.0.1:8765"])
-                    .env("AION_OLLAMA_URL", &ollama_url)
-                    .spawn()
+                Ok(cmd) => match cmd.args(["serve", "127.0.0.1:8765"]).spawn()
                 {
                     Ok((_rx, child)) => tauri_children.push(child),
                     Err(e) => eprintln!("AION: no se pudo lanzar el núcleo: {e}"),
@@ -222,7 +143,7 @@ fn main() {
                     .on_menu_event(|app, event| match event.id.as_ref() {
                         "show" => show_main(app),
                         // "Salir": cierre DEFINITIVO. Dispara RunEvent::Exit, que mata los
-                        // sidecars (aion-core, control-plane, ollama) limpiamente.
+                        // sidecars (aion-core, control-plane, MTPLX) limpiamente.
                         "quit" => app.exit(0),
                         _ => {}
                     })
@@ -249,17 +170,19 @@ fn main() {
                     for child in state.tauri.lock().unwrap().drain(..) {
                         let _ = child.kill();
                     }
-                    if let Some(mut ollama) = state.ollama.lock().unwrap().take() {
-                        // Unix: SIGTERM a TODO el grupo (ollama + sus runners
-                        // llama-server) para un apagado limpio sin huérfanos.
-                        #[cfg(unix)]
+                    // MTPLX lo lanzó el núcleo (que acabamos de matar sin apagado limpio):
+                    // termínalo por su PID apuntado. Uno externo del usuario no tiene pidfile.
+                    #[cfg(unix)]
+                    if let Some(pidfile) = aion_data_dir().map(|d| d.join("mtplx.pid")) {
+                        if let Some(pid) = std::fs::read_to_string(&pidfile)
+                            .ok()
+                            .and_then(|s| s.trim().parse::<i32>().ok())
                         {
-                            let pid = ollama.id() as i32;
                             unsafe {
-                                libc::kill(-pid, libc::SIGTERM);
+                                libc::kill(pid, libc::SIGTERM);
                             }
                         }
-                        let _ = ollama.kill();
+                        let _ = std::fs::remove_file(pidfile);
                     }
                 }
             }

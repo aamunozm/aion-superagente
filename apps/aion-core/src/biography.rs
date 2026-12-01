@@ -14,7 +14,7 @@
 
 use aion_kernel::traits::{GenerateRequest, LlmEngine};
 use aion_kernel::types::Message;
-use aion_llm::OllamaEngine;
+use aion_llm::MtplxEngine;
 use serde::{Deserialize, Serialize};
 use std::sync::Mutex;
 
@@ -106,7 +106,7 @@ fn weave_gap() -> i64 {
 /// jornadas nuevas, o abre un capítulo NUEVO si detecta un punto de inflexión (un cambio de
 /// etapa). Regenera el arco cuando cambia de capítulo. Lento (gate temporal). Idle/background.
 /// Devuelve `(hubo_cambio, detalle)`.
-pub async fn weave_once(engine: &OllamaEngine) -> (bool, String) {
+pub async fn weave_once(engine: &MtplxEngine) -> (bool, String) {
     let now = chrono::Utc::now().timestamp();
     let mut b = load();
     if now - b.last_woven < weave_gap() {
@@ -248,7 +248,7 @@ pub async fn weave_once(engine: &OllamaEngine) -> (bool, String) {
 }
 
 /// Regenera el arco ("empecé como…, he llegado a…") a partir de los títulos de los capítulos.
-async fn regenerate_arc(engine: &OllamaEngine, b: &mut Biography) {
+async fn regenerate_arc(engine: &MtplxEngine, b: &mut Biography) {
     let titles: Vec<String> = b
         .chapters
         .iter()

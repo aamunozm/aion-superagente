@@ -49,9 +49,10 @@ import {
   type ProviderState,
   type SensorConfig,
   type SystemScan,
+  DEFAULT_LOCAL_MODEL,
 } from "@/lib/api";
 
-// Proveedores de motor LLM. "local" = Ollama (privado). Los externos hablan una API
+// Proveedores de motor LLM. "local" = MTPLX (privado). Los externos hablan una API
 // OpenAI-compatible; AION ya despacha a ellas desde el backend (build_engine).
 type ProvKey = "local" | "google" | "deepseek" | "custom";
 const PROVIDERS: Record<
@@ -517,7 +518,7 @@ export default function SettingsPage() {
   const [ccBusy, setCcBusy] = useState(false);
   const [ccMsg, setCcMsg] = useState<string>("");
 
-  // ── Proveedor del motor: LOCAL (Ollama, privado) o API CLOUD (Google / DeepSeek) ──
+  // ── Proveedor del motor: LOCAL (MTPLX, privado) o API CLOUD (Google / DeepSeek) ──
   const [prov, setProv] = useState<ProviderState | null>(null);
   const [provSel, setProvSel] = useState<ProvKey>("local");
   const [provModel, setProvModel] = useState<string>("");
@@ -549,7 +550,7 @@ export default function SettingsPage() {
     setProvMsg("");
     try {
       if (sel === "local") {
-        await providerSet({ kind: "local", model: model || current || "gemma4-reason" });
+        await providerSet({ kind: "local", model: model || current || DEFAULT_LOCAL_MODEL });
         setProvMsg("✅ Motor local activo · privacidad total, nada sale del Mac.");
       } else {
         const preset = PROVIDERS[sel];
@@ -733,30 +734,24 @@ export default function SettingsPage() {
 
   async function refreshModels() {
     try { setInstalled(await modelsInstalled()); } catch { /* */ }
-    try { setCurrent((await status()).engine.replace(/^ollama:/, "")); } catch { /* */ }
+    try { setCurrent((await status()).engine.replace(/^mtplx:/, "")); } catch { /* */ }
   }
-  // Compara nombres de modelo por su nombre COMPLETO (incluido el tag de tamaño),
-  // normalizando solo la etiqueta implícita `:latest`. Antes se comparaba por la base
-  // de familia (`nombre.split(":")[0]`), lo que marcaba "instalado"/"En uso" a TODOS los
-  // tamaños de una misma familia: con qwen2.5-abliterate:7b activo, el :14b también se
-  // iluminaba porque comparten base. El tag (7b/14b) es justo lo que los distingue.
-  const normName = (s: string) => (s.includes(":") ? s : `${s}:latest`);
-  const isInstalled = (ollama: string) =>
-    installed.some((i) => normName(i.name) === normName(ollama));
-  const isCurrent = (ollama: string) => normName(current) === normName(ollama);
+  // Los modelos son ids de repo de Hugging Face (`org/nombre`): se comparan tal cual.
+  const isInstalled = (id: string) => installed.some((i) => i.name === id);
+  const isCurrent = (id: string) => current === id;
 
   // Usa un modelo: si no está instalado, lo descarga (con progreso) y luego lo activa.
   async function useModel(m: ModelOption) {
     if (busyModel) return;
-    setBusyModel(m.ollama_name); setModelMsg(""); setPullPct(0);
+    setBusyModel(m.model_id); setModelMsg(""); setPullPct(0);
     try {
-      if (!isInstalled(m.ollama_name)) {
+      if (!isInstalled(m.model_id)) {
         setModelMsg(`Descargando ${m.name}…`);
-        await modelsPull(m.ollama_name, (e) => {
+        await modelsPull(m.model_id, (e) => {
           if (typeof e.percent === "number") setPullPct(e.percent);
         });
       }
-      await providerSet({ kind: "local", model: m.ollama_name });
+      await providerSet({ kind: "local", model: m.model_id });
       setModelMsg(`✅ ${m.name} activado`);
       await refreshModels();
     } catch (e) {
@@ -766,9 +761,9 @@ export default function SettingsPage() {
     }
   }
 
-  async function removeModel(ollama: string) {
-    if (!confirm(`¿Eliminar el modelo «${ollama}»? Liberará espacio en disco.`)) return;
-    try { await modelsRemove(ollama); await refreshModels(); }
+  async function removeModel(id: string) {
+    if (!confirm(`¿Eliminar el modelo «${id}»? Liberará espacio en disco.`)) return;
+    try { await modelsRemove(id); await refreshModels(); }
     catch (e) { setModelMsg(`⚠️ ${e instanceof Error ? e.message : "error"}`); }
   }
   const [creds, setCreds] = useState<CredMeta[]>([]);
@@ -944,9 +939,9 @@ export default function SettingsPage() {
           <div className="flex flex-col gap-2">
             {catalog.map((m) => {
               const fits = scan ? m.tier === scan.tier || m.size_gb <= scan.ram_gb * 0.6 : true;
-              const cur = isCurrent(m.ollama_name);
-              const inst = isInstalled(m.ollama_name);
-              const busy = busyModel === m.ollama_name;
+              const cur = isCurrent(m.model_id);
+              const inst = isInstalled(m.model_id);
+              const busy = busyModel === m.model_id;
               return (
                 <div
                   key={m.id}
@@ -979,7 +974,7 @@ export default function SettingsPage() {
                     </button>
                   )}
                   {inst && !cur && !busyModel && (
-                    <button onClick={() => removeModel(m.ollama_name)} className="text-xs shrink-0 opacity-60 hover:opacity-100" style={{ color: "#ef4444" }} title={t("settings.removeModel")}>✕</button>
+                    <button onClick={() => removeModel(m.model_id)} className="text-xs shrink-0 opacity-60 hover:opacity-100" style={{ color: "#ef4444" }} title={t("settings.removeModel")}>✕</button>
                   )}
                 </div>
               );
@@ -1015,7 +1010,7 @@ export default function SettingsPage() {
             {prov?.kind === "external" ? (
               <span>Activo: <strong>API cloud</strong> · {prov.model} {prov.has_key ? "· key guardada 🔒" : "· sin key ⚠️"}</span>
             ) : (
-              <span>Activo: <strong>Local (Ollama)</strong> · {prov?.model ?? current ?? "—"} · privacidad total</span>
+              <span>Activo: <strong>Local (MTPLX)</strong> · {prov?.model ?? current ?? "—"} · privacidad total</span>
             )}
           </div>
 

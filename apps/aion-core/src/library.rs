@@ -6,7 +6,7 @@
 //! recupera con **cita** (fuente + nº de fragmento). Es un almacén SEPARADO de la
 //! memoria personal (`memory.jsonl`) para no mezclar libros con tus recuerdos.
 
-use aion_memory::{cosine, OllamaEmbedder};
+use aion_memory::{cosine, LocalEmbedder};
 use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -38,7 +38,7 @@ pub struct Passage {
 /// Biblioteca de conocimiento persistente (JSONL).
 pub struct Library {
     path: PathBuf,
-    embedder: OllamaEmbedder,
+    embedder: LocalEmbedder,
     chunks: Vec<Chunk>,
 }
 
@@ -49,7 +49,7 @@ impl Library {
         let chunks = load(&path);
         Self {
             path,
-            embedder: OllamaEmbedder::default_local(),
+            embedder: LocalEmbedder::default_local(),
             chunks,
         }
     }

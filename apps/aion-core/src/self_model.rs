@@ -23,7 +23,7 @@ const DOC_GOVERNANCE: &str = include_str!("../../../docs/GOVERNANCE.md");
 
 /// Pincelada compacta SIEMPRE presente en el prompt (perf: corta; el detalle va por RAG).
 pub const SELF_SUMMARY: &str = "TU CUERPO (conoces lo que eres y lo que PUEDES hacer): tu núcleo es \
-Rust (crates aion-*) en el Mac de Ariel; piensas con un LLM intercambiable (Ollama/Gemma local o por \
+Rust (crates aion-*) en el Mac de Ariel; piensas con un LLM intercambiable (Inkling 2 Mini local vía MTPLX, con visión, o por \
 API); HABLAS con voz propia REAL, sintetizada 100% LOCAL en el Mac (NO la voz del sistema ni una API \
 externa): por defecto Qwen3-TTS vía MLX —multilingüe, en TIEMPO REAL y capaz de CLONAR una voz (tienes \
 una voz chilena clonada)—, con Piper (latino) y Kokoro de respaldo; le hablas a tu TTS por /api/tts y \

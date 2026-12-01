@@ -1,0 +1,230 @@
+//! **Arranque y supervisión del runtime LOCAL MTPLX.**
+//!
+//! MTPLX (MLX + multi-token prediction, Apple Silicon) sustituye a Ollama. Sirve en un solo
+//! proceso el modelo de chat (Inkling 2 Mini Uncensored, texto + visión) y el de embeddings
+//! (Qwen3-Embedding), con API OpenAI-compatible en `127.0.0.1:8000`.
+//!
+//! **Idempotente y respetuoso**: si ya hay un MTPLX respondiendo (la app de escritorio de
+//! MTPLX o un `mtplx serve` del usuario), lo reutiliza; solo si NO hay, lanza `mtplx serve`
+//! como hijo y lo termina al cerrar AION limpiamente. *Fail-open*: si no encuentra el
+//! binario o no arranca a tiempo, AION sigue sirviendo y lo que dependa del modelo degrada.
+//!
+//! Binario: `AION_MTPLX_BIN` → `/opt/homebrew/bin/mtplx` → `/usr/local/bin/mtplx` → `mtplx`
+//! del PATH. Se instala con `brew install youssofal/mtplx/mtplx`.
+
+use crate::local_runtime::LocalRuntime;
+use async_trait::async_trait;
+use std::process::{Child, Command};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+/// Implementación de [`LocalRuntime`] para MTPLX.
+pub struct MtplxRuntime;
+
+#[async_trait]
+impl LocalRuntime for MtplxRuntime {
+    fn name(&self) -> &'static str {
+        "mtplx"
+    }
+    async fn ensure_running(&self) -> bool {
+        ensure_running().await
+    }
+    fn shutdown(&self) {
+        shutdown()
+    }
+}
+
+/// El hijo que LANZAMOS nosotros (si lo hicimos). Solo a este lo terminamos al cerrar.
+static SPAWNED: Mutex<Option<Child>> = Mutex::new(None);
+
+fn pid_file() -> std::path::PathBuf {
+    crate::app_data_dir().join("mtplx.pid")
+}
+
+/// URL base del runtime (sin `/v1`).
+pub(crate) fn base_url() -> String {
+    aion_llm::MtplxEngine::base_url_from_env()
+}
+
+/// Puerto de la URL base (para `mtplx serve --port`).
+fn port() -> String {
+    base_url()
+        .rsplit(':')
+        .next()
+        .map(|p| p.trim_end_matches('/').to_string())
+        .filter(|p| p.chars().all(|c| c.is_ascii_digit()) && !p.is_empty())
+        .unwrap_or_else(|| "8000".to_string())
+}
+
+/// Modelo de chat a servir: el local configurado en el proveedor (o el de por defecto).
+pub(crate) fn chat_model() -> String {
+    crate::provider::local_chat_model(&crate::provider::load())
+}
+
+/// Modelo de embeddings a servir (mismo que usa `LocalEmbedder`).
+pub(crate) fn embed_model() -> String {
+    aion_memory::LocalEmbedder::default_local()
+        .model()
+        .to_string()
+}
+
+/// Resuelve el binario `mtplx`.
+pub(crate) fn binary() -> std::path::PathBuf {
+    if let Ok(p) = std::env::var("AION_MTPLX_BIN") {
+        let pb = std::path::PathBuf::from(p);
+        if pb.exists() {
+            return pb;
+        }
+    }
+    for known in ["/opt/homebrew/bin/mtplx", "/usr/local/bin/mtplx"] {
+        let pb = std::path::PathBuf::from(known);
+        if pb.exists() {
+            return pb;
+        }
+    }
+    std::path::PathBuf::from("mtplx")
+}
+
+/// ¿Responde ya un servidor MTPLX?
+async fn is_up() -> bool {
+    reqwest::Client::new()
+        .get(format!("{}/health", base_url()))
+        .timeout(Duration::from_secs(2))
+        .send()
+        .await
+        .map(|r| r.status().is_success())
+        .unwrap_or(false)
+}
+
+/// Argumentos de `mtplx serve` para el chat + embeddings de AION. El id servido es el mismo
+/// id de repo que guarda la config (así `model` de cada petición coincide sin traducir).
+pub(crate) fn serve_args(chat: &str, embed: &str, port: &str) -> Vec<String> {
+    let mut a: Vec<String> = vec![
+        "serve".into(),
+        "--model".into(),
+        chat.into(),
+        "--model-id".into(),
+        chat.into(),
+        "--embedding-model".into(),
+        format!("{embed}={embed}"),
+        "--host".into(),
+        "127.0.0.1".into(),
+        "--port".into(),
+        port.into(),
+        // Solo escucha en loopback; la API de AION (:8765) es la que lleva auth.
+        "--no-auth".into(),
+        "--no-stats-footer".into(),
+        "--yes".into(),
+    ];
+    // Equipos justos de RAM (p. ej. 32 GB con Inkling, 17 GB fijados): por defecto se admiten
+    // peticiones aunque haya que tirar de swap, en vez de rechazarlas (decisión de Ariel,
+    // dic-2026: mejor lento que sin respuesta). `AION_MTPLX_NO_SWAP` vuelve al modo estricto.
+    if std::env::var("AION_MTPLX_NO_SWAP").is_err() {
+        a.push("--allow-swap".into());
+    }
+    // Caché KV cuantizada (q8 por defecto; `AION_MTPLX_KV_QUANT=q4|off`): menos RAM por token.
+    let kv = std::env::var("AION_MTPLX_KV_QUANT").unwrap_or_else(|_| "q8".into());
+    if matches!(kv.as_str(), "q8" | "q4") {
+        a.extend(["--kv-quant".into(), kv]);
+    }
+    // Los packs MTPLX traen cabezas MTP; los MLX genéricos solo corren en AR.
+    if std::env::var("AION_MTPLX_NO_MTP").is_ok() {
+        a.extend(["--no-mtp".into(), "--generation-mode".into(), "ar".into()]);
+    }
+    a
+}
+
+/// Asegura que haya un MTPLX escuchando. Idempotente. Devuelve `true` si quedó disponible.
+async fn ensure_running() -> bool {
+    if is_up().await {
+        tracing::info!("MTPLX ya responde — reutilizo el servidor existente");
+        return true;
+    }
+    let bin = binary();
+    let args = serve_args(&chat_model(), &embed_model(), &port());
+    tracing::info!(bin = %bin.display(), ?args, "lanzando MTPLX");
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(crate::app_data_dir().join("mtplx.log"));
+    let mut cmd = Command::new(&bin);
+    cmd.args(&args);
+    match log {
+        Ok(f) => {
+            let f2 = f.try_clone().ok();
+            cmd.stdout(f);
+            match f2 {
+                Some(f2) => cmd.stderr(f2),
+                None => cmd.stderr(std::process::Stdio::null()),
+            };
+        }
+        Err(_) => {
+            cmd.stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+        }
+    }
+    match cmd.spawn() {
+        Ok(child) => {
+            // PID apuntado: el shell de escritorio lo termina al salir aunque este proceso
+            // muera sin apagado limpio (los sidecars Tauri se matan con SIGKILL).
+            let _ = std::fs::write(pid_file(), child.id().to_string());
+            *SPAWNED.lock().unwrap_or_else(|e| e.into_inner()) = Some(child)
+        }
+        Err(e) => {
+            tracing::error!(
+                error = %e,
+                "no pude lanzar MTPLX (¿instalado? `brew install youssofal/mtplx/mtplx`)"
+            );
+            return false;
+        }
+    }
+    // Cargar ~17 GB de pesos tarda: health-check hasta 3 min.
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(180) {
+        if is_up().await {
+            tracing::info!("MTPLX arriba y respondiendo");
+            return true;
+        }
+        // Si el hijo murió (p. ej. memoria insuficiente), no esperes en vano.
+        if let Some(child) = SPAWNED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            if let Ok(Some(status)) = child.try_wait() {
+                tracing::error!(%status, "MTPLX terminó al arrancar; ver mtplx.log");
+                return false;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+    }
+    tracing::error!("MTPLX no respondió en 180 s; ver mtplx.log");
+    false
+}
+
+/// Termina el MTPLX que lanzamos NOSOTROS (si lo hicimos). Uno externo no se toca.
+fn shutdown() {
+    if let Some(mut child) = SPAWNED.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_file(pid_file());
+        tracing::info!("MTPLX detenido (lo habíamos lanzado nosotros)");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn serve_args_serve_chat_and_embeddings_on_loopback() {
+        let a = serve_args("org/chat", "org/emb", "8000");
+        let s = a.join(" ");
+        assert!(s.starts_with("serve --model org/chat --model-id org/chat"));
+        assert!(s.contains("--embedding-model org/emb=org/emb"));
+        assert!(s.contains("--host 127.0.0.1 --port 8000"));
+        assert!(s.contains("--no-auth"));
+        if std::env::var("AION_MTPLX_NO_SWAP").is_err() {
+            assert!(s.contains("--allow-swap"));
+        }
+        if std::env::var("AION_MTPLX_KV_QUANT").is_err() {
+            assert!(s.contains("--kv-quant q8"));
+        }
+    }
+}

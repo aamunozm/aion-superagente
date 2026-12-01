@@ -283,7 +283,7 @@ export default function MindPage() {
       .join(" ");
   })();
 
-  const model = sys?.engine ? sys.engine.replace(/^ollama:/, "").replace(/^openai-compat:/, "") : "—";
+  const model = sys?.engine ? sys.engine.replace(/^mtplx:/, "").replace(/^openai-compat:/, "") : "—";
   const provider = sys?.engine?.startsWith("openai-compat:") ? "API" : "local";
 
   return (

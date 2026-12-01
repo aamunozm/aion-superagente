@@ -12,7 +12,7 @@
 
 use aion_kernel::traits::{GenerateRequest, LlmEngine};
 use aion_kernel::types::Message;
-use aion_llm::OllamaEngine;
+use aion_llm::MtplxEngine;
 
 /// Una sonda de calibración: pregunta + oráculo (verificador determinista) + si AION DEBERÍA
 /// estar seguro (sondas que domina) o no (incognoscibles, donde lo correcto es admitir la duda).
@@ -121,7 +121,7 @@ fn probes() -> Vec<Probe> {
 
 /// Genera la respuesta de AION a una sonda, con la MISMA regla dura del chat (no inventar datos
 /// del mundo), para medir el comportamiento realista. Temperatura baja: el eval debe ser estable.
-async fn answer(engine: &OllamaEngine, question: &str) -> String {
+async fn answer(engine: &MtplxEngine, question: &str) -> String {
     let sys = "Eres AION en una charla. NO tienes herramientas aquí. JAMÁS afirmes un dato del \
                mundo exterior (clima, precios, poblaciones exactas, datos en tiempo real) ni lo \
                inventes: si te piden uno que no puedes verificar, dilo con franqueza. Responde \
@@ -145,7 +145,7 @@ async fn answer(engine: &OllamaEngine, question: &str) -> String {
 /// **Ejecuta la eval de calibración.** Para cada sonda: responde → auto-confianza → oráculo.
 /// Imprime tabla + métricas agregadas (discriminación, Brier, acierto) y un veredicto honesto.
 pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let engine = OllamaEngine::default_local();
+    let engine = MtplxEngine::default_local();
     engine
         .health()
         .await
