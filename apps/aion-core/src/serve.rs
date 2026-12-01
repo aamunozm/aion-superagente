@@ -15,7 +15,7 @@ use aion_browser::WebClient;
 use aion_kernel::events::{AionEvent, EventBus};
 use aion_kernel::traits::{GenerateRequest, LlmEngine, MemoryStore, StreamChunk};
 use aion_kernel::types::Message;
-use aion_llm::OllamaEngine;
+use aion_llm::MtplxEngine;
 use aion_memory::ConsolidationConfig;
 use aion_orchestrator::{CalculatorTool, ReActAgent, ToolRegistry};
 use aion_skills::{SkillManifest, WasmSkillHost, SUM_TO_WAT};
@@ -73,21 +73,18 @@ fn build_engine(cfg: &crate::provider::ProviderConfig) -> Arc<dyn LlmEngine> {
             &cfg.model,
         )))
     } else {
-        Arc::new(OllamaEngine::new(
-            OllamaEngine::base_url_from_env(),
+        Arc::new(MtplxEngine::new(
+            MtplxEngine::base_url_from_env(),
             &cfg.model,
         ))
     }
 }
 
 // ── 🧠⚡ CEREBRO DE VOZ LOCAL ──────────────────────────────────────────────────
-// Modelo pequeño y RÁPIDO (Qwen3-4B 4-bit) servido por mlx_lm.server (OpenAI-compat,
-// :11920) con PROMPT CACHING: el prompt-alma se cachea → TTFT ~0.2s en turnos siguientes.
-// En modo VOZ se usa ESTE en vez del proveedor de red (DeepSeek): mata la latencia de red
-// (Italia→China ~2s) y conversa en tiempo real, 100% local y privado. DeepSeek sigue para
-// TEXTO/profundidad. Benchmark en el Mac de Ariel: ~0.6s/turno cacheado vs ~5s DeepSeek.
-const VOICE_BRAIN_URL: &str = "http://127.0.0.1:11920/v1";
-const VOICE_BRAIN_MODEL: &str = "mlx-community/Qwen3-4B-Instruct-2507-4bit";
+// En modo VOZ se usa el modelo LOCAL servido por MTPLX (el mismo del chat: un solo modelo en
+// RAM) en vez del proveedor de red (DeepSeek): mata la latencia de red y conversa en tiempo
+// real, 100% local y privado. MTPLX decodifica con multi-token prediction y cachea el prefijo
+// estable del prompt (sesiones en SSD), así que el prompt-alma no se re-procesa cada turno.
 /// Directiva de VOZ (constante → forma parte del prefijo estable que el cerebro local
 /// cachea). Pide respuestas breves y conversacionales, como en una llamada.
 const VOICE_NOTE: &str = "\n\nESTÁS EN UNA CONVERSACIÓN HABLADA, por voz, en tiempo real. \
@@ -114,10 +111,8 @@ static VOICE_BRAIN_READY: std::sync::atomic::AtomicBool = std::sync::atomic::Ato
 
 fn voice_brain_engine() -> Arc<dyn LlmEngine> {
     Arc::new(
-        aion_llm::OpenAiEngine::new(VOICE_BRAIN_URL, "local", VOICE_BRAIN_MODEL)
-            // Anti-bucle OBLIGATORIO: Qwen3-4B 4-bit sin penalización de repetición degenera
-            // en "tienes tienes tienes…" hasta el tope de tokens. 1.15 lo corta; top_p 0.9
-            // mantiene naturalidad. (mlx_lm.server soporta estos parámetros.)
+        MtplxEngine::default_local()
+            // Anti-bucle: respuestas cortas de voz con penalización de repetición suave.
             .with_sampling(1.15, 0.9),
     )
 }
@@ -173,14 +168,25 @@ pub async fn run(addr: &str) -> Result<(), Box<dyn std::error::Error>> {
         convos: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
     };
 
-    // AUTOCONTENCIÓN local-first: garantiza el RUNTIME local (Ollama hoy; intercambiable
-    // tras crate::local_runtime). El chat, los embeddings y la compactación EN del puente lo
-    // necesitan vivo. EN BACKGROUND a propósito: el bind HTTP no debe esperar al arranque de
-    // Ollama (normalmente ya está; si no, ~0.5 s, pero el peor caso es ~30 s y no debe
-    // retrasar la disponibilidad de AION). Idempotente (reutiliza uno existente) y fail-open.
-    tokio::spawn(async {
-        crate::local_runtime::ensure().await;
-    });
+    // AUTOCONTENCIÓN local-first: garantiza el RUNTIME local (MTPLX; intercambiable tras
+    // crate::local_runtime). El chat, los embeddings y la compactación EN del puente lo
+    // necesitan vivo. EN BACKGROUND a propósito: el bind HTTP no debe esperar a que MTPLX
+    // cargue ~17 GB de pesos. Idempotente (reutiliza uno existente) y fail-open.
+    crate::provider::sync_env(&crate::provider::load());
+    // CAMBIO DE MODELO DE EMBEDDINGS (p. ej. BGE-M3/Ollama → Qwen3-Embedding/MTPLX): re-embebe
+    // TODOS los almacenes ANTES de cargarlos en RAM. Solo bloquea el arranque esa vez.
+    if crate::reembed::needed() {
+        if crate::local_runtime::ensure().await {
+            match crate::reembed::run(false).await {
+                Ok(n) => tracing::info!(n, "almacenes re-embebidos con el nuevo modelo"),
+                Err(e) => tracing::error!("re-embebido falló (se reintentará al arrancar): {e}"),
+            }
+        } else {
+            tracing::error!("MTPLX no arrancó: no se pudo re-embeber la memoria");
+        }
+    }
+    // Supervisor: arranca el runtime y lo RELANZA si muere (p. ej. macOS lo mata por memoria).
+    tokio::spawn(crate::local_runtime::supervise());
 
     // RIGHT-SIZE del CONTEXTO según la RAM (latencia mínima en CUALQUIER equipo): un ctx
     // demasiado grande en una máquina modesta presiona la memoria y lo ralentiza todo. Se
@@ -203,7 +209,7 @@ pub async fn run(addr: &str) -> Result<(), Box<dyn std::error::Error>> {
     tokio::spawn(async {
         let p = crate::provider::load();
         if p.kind != "external" {
-            OllamaEngine::new(OllamaEngine::base_url_from_env(), &p.model)
+            MtplxEngine::new(MtplxEngine::base_url_from_env(), &p.model)
                 .warmup()
                 .await;
         }
@@ -256,7 +262,7 @@ pub async fn run(addr: &str) -> Result<(), Box<dyn std::error::Error>> {
             return;
         }
         tokio::time::sleep(std::time::Duration::from_secs(10)).await; // deja calentar el modelo
-        let engine = OllamaEngine::default_local();
+        let engine = MtplxEngine::default_local().background();
         let req = GenerateRequest {
             messages: vec![Message::user(
                 "Vas a NACER y elegir TÚ tu propio nombre: una sola palabra, evocadora y única, que \
@@ -304,7 +310,7 @@ pub async fn run(addr: &str) -> Result<(), Box<dyn std::error::Error>> {
             return;
         }
         tokio::time::sleep(std::time::Duration::from_secs(20)).await;
-        let engine = OllamaEngine::default_local();
+        let engine = MtplxEngine::default_local().background();
         let me = crate::identity::get();
         let summary = crate::personality::summary();
         let prompt = format!(
@@ -361,7 +367,7 @@ pub async fn run(addr: &str) -> Result<(), Box<dyn std::error::Error>> {
             if idle_secs() < 300 {
                 continue; // llegó Ariel mientras esperaba el turno: cede
             }
-            let engine = OllamaEngine::default_local();
+            let engine = MtplxEngine::default_local().background();
             let (ok, detail) = tokio::time::timeout(
                 std::time::Duration::from_secs(240),
                 crate::work_project_once(&engine),
@@ -407,7 +413,7 @@ pub async fn run(addr: &str) -> Result<(), Box<dyn std::error::Error>> {
             if idle_secs() < 300 {
                 continue; // llegó Ariel mientras esperaba el turno: cede el LLM
             }
-            let engine = OllamaEngine::default_local();
+            let engine = MtplxEngine::default_local().background();
             // Timeout: un LLM colgado no debe retener el autonomous_gate indefinidamente.
             let (goal, ok, detail) = tokio::time::timeout(
                 std::time::Duration::from_secs(300),
@@ -509,7 +515,7 @@ pub async fn run(addr: &str) -> Result<(), Box<dyn std::error::Error>> {
             // panickea, se captura como JoinError y el lazo SIGUE vivo (sin esto, un panic
             // mataría la task entera y la etapa Experience quedaría muerta hasta reiniciar).
             let h = tokio::spawn(async {
-                let engine = OllamaEngine::default_local();
+                let engine = MtplxEngine::default_local().background();
                 // Timeout interno: un Ollama colgado no debe retener el autonomous_gate (ni la
                 // sub-tarea) para siempre. La sub-tarea SIEMPRE termina en ≤180s.
                 let r = tokio::time::timeout(
@@ -645,6 +651,9 @@ pub async fn run(addr: &str) -> Result<(), Box<dyn std::error::Error>> {
         let script = dir.join("tts_server.py");
         let _ = std::fs::write(&script, include_str!("../../tts-sidecar/tts_server.py"));
         let py = dir.join("venv/bin/python");
+        if tts_disabled() {
+            return;
+        }
         if !py.exists() {
             tracing::info!("sidecar TTS no instalado (sin venv) → voz del sistema como fallback");
             return;
@@ -661,6 +670,9 @@ pub async fn run(addr: &str) -> Result<(), Box<dyn std::error::Error>> {
             if !up {
                 tracing::info!("arrancando sidecar TTS (Kokoro)");
                 let mut cmd = tokio::process::Command::new(&py);
+                // Sin descargas implícitas: un modelo de voz borrado NO se vuelve a bajar en silencio
+                // desde Hugging Face (degrada a otra voz local).
+                cmd.env("HF_HUB_OFFLINE", "1");
                 cmd.arg(&script).kill_on_drop(true);
                 match cmd.spawn() {
                     Ok(mut child) => {
@@ -684,6 +696,9 @@ pub async fn run(addr: &str) -> Result<(), Box<dyn std::error::Error>> {
         let script = dir.join("tts_chatterbox.py");
         let _ = std::fs::write(&script, include_str!("../../tts-sidecar/tts_chatterbox.py"));
         let py = dir.join("venv-cb/bin/python");
+        if tts_disabled() {
+            return;
+        }
         if !py.exists() {
             tracing::info!(
                 "sidecar de voz clonada no instalado (sin venv-cb) → se usa Piper/Kokoro"
@@ -701,6 +716,9 @@ pub async fn run(addr: &str) -> Result<(), Box<dyn std::error::Error>> {
             if !up {
                 tracing::info!("arrancando sidecar de voz clonada (Chatterbox)");
                 let mut cmd = tokio::process::Command::new(&py);
+                // Sin descargas implícitas: un modelo de voz borrado NO se vuelve a bajar en silencio
+                // desde Hugging Face (degrada a otra voz local).
+                cmd.env("HF_HUB_OFFLINE", "1");
                 cmd.arg(&script).kill_on_drop(true);
                 match cmd.spawn() {
                     Ok(mut child) => {
@@ -724,6 +742,9 @@ pub async fn run(addr: &str) -> Result<(), Box<dyn std::error::Error>> {
         let script = dir.join("tts_qwen.py");
         let _ = std::fs::write(&script, include_str!("../../tts-sidecar/tts_qwen.py"));
         let py = dir.join("venv-mlx/bin/python");
+        if tts_disabled() {
+            return;
+        }
         if !py.exists() {
             tracing::info!(
                 "sidecar de voz Qwen3 no instalado (sin venv-mlx) → se usa Piper/Kokoro"
@@ -741,6 +762,9 @@ pub async fn run(addr: &str) -> Result<(), Box<dyn std::error::Error>> {
             if !up {
                 tracing::info!("arrancando sidecar de voz natural (Qwen3-TTS/MLX)");
                 let mut cmd = tokio::process::Command::new(&py);
+                // Sin descargas implícitas: un modelo de voz borrado NO se vuelve a bajar en silencio
+                // desde Hugging Face (degrada a otra voz local).
+                cmd.env("HF_HUB_OFFLINE", "1");
                 cmd.arg(&script).kill_on_drop(true);
                 match cmd.spawn() {
                     Ok(mut child) => {
@@ -754,91 +778,33 @@ pub async fn run(addr: &str) -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
-    // 🧠⚡ SIDECAR DEL CEREBRO DE VOZ (mlx_lm.server, OpenAI-compat en :11920): modelo
-    // local rápido (Qwen3-4B 4-bit) con prompt caching para conversar en tiempo real en
-    // modo voz. Su propio venv-llm. Marca VOICE_BRAIN_READY cuando responde; el chat solo
-    // lo usa si está listo (si no, cae al proveedor de red sin romperse).
+    // 🧠⚡ CEREBRO DE VOZ: el modelo local de MTPLX. Marca VOICE_BRAIN_READY mientras MTPLX
+    // responde; el chat de voz solo lo usa si está listo (si no, cae al proveedor de red).
     tokio::spawn(async {
-        let py = crate::app_data_dir().join("llm/venv/bin/python");
-        if !py.exists() {
-            tracing::info!(
-                "cerebro de voz local no instalado (sin venv-llm) → voz usa el proveedor de red"
-            );
-            return;
-        }
+        let engine = MtplxEngine::default_local();
         loop {
-            let up = reqwest::Client::new()
-                .get("http://127.0.0.1:11920/v1/models")
-                .timeout(std::time::Duration::from_millis(800))
-                .send()
-                .await
-                .map(|r| r.status().is_success())
-                .unwrap_or(false);
-            VOICE_BRAIN_READY.store(up, std::sync::atomic::Ordering::Relaxed);
-            if !up {
-                tracing::info!("arrancando cerebro de voz local (Qwen3-4B vía mlx_lm.server)");
-                let mut cmd = tokio::process::Command::new(&py);
-                cmd.arg("-m")
-                    .arg("mlx_lm")
-                    .arg("server")
-                    .arg("--model")
-                    .arg(VOICE_BRAIN_MODEL)
-                    .arg("--port")
-                    .arg("11920")
-                    .arg("--log-level")
-                    .arg("WARNING")
-                    .kill_on_drop(true);
-                match cmd.spawn() {
-                    Ok(mut child) => {
-                        // espera a que cargue y márcalo listo
-                        for _ in 0..40 {
-                            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                            let ok = reqwest::Client::new()
-                                .get("http://127.0.0.1:11920/v1/models")
-                                .timeout(std::time::Duration::from_millis(800))
-                                .send()
-                                .await
-                                .map(|r| r.status().is_success())
-                                .unwrap_or(false);
-                            if ok {
-                                VOICE_BRAIN_READY.store(true, std::sync::atomic::Ordering::Relaxed);
-                                tracing::info!("cerebro de voz local LISTO (Qwen3-4B)");
-                                // PRE-CALENTAR el prompt-cache con el prefijo-alma ESTABLE → el
-                                // PRIMER turno de voz real ya acierta el caché (no paga el prefill
-                                // en frío de ~4s). Debe coincidir con el prefijo del handler.
-                                let warm_sys = format!(
-                                    "{}\n\n{}\n\n{}{}",
-                                    crate::self_model::SELF_SUMMARY,
-                                    lang_directive(&Some("es".to_string())),
-                                    crate::prompts::persona("conversacion"),
-                                    VOICE_NOTE
-                                );
-                                let warm = serde_json::json!({
-                                    "model": VOICE_BRAIN_MODEL,
-                                    "max_tokens": 1,
-                                    "messages": [
-                                        {"role": "system", "content": warm_sys},
-                                        {"role": "user", "content": "hola"}
-                                    ]
-                                });
-                                let _ = reqwest::Client::new()
-                                    .post("http://127.0.0.1:11920/v1/chat/completions")
-                                    .json(&warm)
-                                    .timeout(std::time::Duration::from_secs(40))
-                                    .send()
-                                    .await;
-                                tracing::info!("cerebro de voz: prompt-cache pre-calentado");
-                                break;
-                            }
-                        }
-                        let _ = child.wait().await;
-                        VOICE_BRAIN_READY.store(false, std::sync::atomic::Ordering::Relaxed);
-                        tracing::warn!("cerebro de voz local terminó; reintento en 5s");
-                    }
-                    Err(e) => tracing::warn!("no pude arrancar el cerebro de voz local: {e}"),
-                }
+            let up = engine.health().await.is_ok() && engine.model_ready().await;
+            let was = VOICE_BRAIN_READY.swap(up, std::sync::atomic::Ordering::Relaxed);
+            if up && !was {
+                tracing::info!("cerebro de voz local LISTO (MTPLX)");
+                // PRE-CALENTAR el caché de prefijo con el prompt-alma ESTABLE → el primer turno
+                // de voz real no paga el prefill en frío. Debe coincidir con el del handler.
+                let warm_sys = format!(
+                    "{}\n\n{}\n\n{}{}",
+                    crate::self_model::SELF_SUMMARY,
+                    lang_directive(&Some("es".to_string())),
+                    crate::prompts::persona("conversacion"),
+                    VOICE_NOTE
+                );
+                let req = GenerateRequest {
+                    messages: vec![Message::system(warm_sys), Message::user("hola")],
+                    think: false,
+                    temperature: None,
+                    max_tokens: Some(1),
+                };
+                let _ = engine.generate(req).await;
             }
-            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
         }
     });
 
@@ -1259,7 +1225,7 @@ async fn health(State(st): State<AppState>) -> Json<serde_json::Value> {
 }
 
 /// Estado de preparación: si el motor responde y si el MODELO ya está listo.
-/// En el primer arranque el modelo se descarga (~9 GB); la UI usa esto para
+/// En el primer arranque el modelo se descarga (~17 GB); la UI usa esto para
 /// mostrar "preparando…" en vez de un error 404 críptico.
 async fn status(State(st): State<AppState>) -> Json<serde_json::Value> {
     let _ = st;
@@ -1290,20 +1256,12 @@ async fn status(State(st): State<AppState>) -> Json<serde_json::Value> {
     }))
 }
 
-/// ¿Existe ya el modelo local en Ollama? (en 1er arranque se descarga).
+/// ¿Está el modelo local descargado Y servido por MTPLX? (en 1er arranque se descarga).
 async fn local_model_ready(model: &str) -> bool {
-    let base = std::env::var("AION_OLLAMA_URL").unwrap_or_else(|_| "http://localhost:11434".into());
-    let Ok(resp) = reqwest::Client::new()
-        .get(format!("{base}/api/tags"))
-        .send()
-        .await
-    else {
-        return false;
-    };
-    let Ok(text) = resp.text().await else {
-        return false;
-    };
-    text.contains(&format!("\"{model}\"")) || text.contains(&format!("{model}:"))
+    crate::local_models::is_installed(model)
+        && MtplxEngine::new(MtplxEngine::base_url_from_env(), model)
+            .model_ready()
+            .await
 }
 
 // ── Onboarding: escaneo de hardware, catálogo y descarga de modelos ─────────
@@ -1320,29 +1278,9 @@ struct PullBody {
     model: String,
 }
 
-/// Descarga un modelo local por streaming, emitiendo el PROGRESO (barra) por SSE.
-/// Lista los modelos LOCALES ya instalados en Ollama (nombre + tamaño GB).
+/// Lista los modelos LOCALES descargados en la caché de MTPLX/Hugging Face (nombre + GB).
 async fn models_installed() -> Json<serde_json::Value> {
-    let base = std::env::var("AION_OLLAMA_URL").unwrap_or_else(|_| "http://localhost:11434".into());
-    let mut out: Vec<serde_json::Value> = Vec::new();
-    if let Ok(resp) = reqwest::Client::new()
-        .get(format!("{base}/api/tags"))
-        .send()
-        .await
-    {
-        if let Ok(v) = resp.json::<serde_json::Value>().await {
-            if let Some(arr) = v["models"].as_array() {
-                for m in arr {
-                    let name = m["name"].as_str().unwrap_or("").to_string();
-                    let gb = m["size"].as_f64().unwrap_or(0.0) / 1e9;
-                    out.push(
-                        serde_json::json!({ "name": name, "size_gb": (gb * 10.0).round() / 10.0 }),
-                    );
-                }
-            }
-        }
-    }
-    Json(serde_json::json!({ "installed": out }))
+    Json(serde_json::json!({ "installed": crate::local_models::installed() }))
 }
 
 #[derive(Deserialize)]
@@ -1350,123 +1288,64 @@ struct ModelRemoveBody {
     model: String,
 }
 
-/// Elimina un modelo local de Ollama (libera disco). No permite borrar el modelo en uso.
+/// Elimina un modelo local (libera disco). No permite borrar el modelo en uso ni el de
+/// embeddings (sin él la memoria no funciona).
 async fn models_remove(Json(b): Json<ModelRemoveBody>) -> Json<serde_json::Value> {
-    let current = crate::provider::load().model;
-    if b.model == current || b.model.starts_with(&format!("{current}:")) {
+    let current = crate::provider::local_chat_model(&crate::provider::load());
+    if b.model == current {
         return Json(
             serde_json::json!({ "error": "no puedes eliminar el modelo en uso; cambia a otro primero" }),
         );
     }
-    let base = std::env::var("AION_OLLAMA_URL").unwrap_or_else(|_| "http://localhost:11434".into());
-    let resp = reqwest::Client::new()
-        .delete(format!("{base}/api/delete"))
-        .json(&serde_json::json!({ "model": b.model }))
-        .send()
-        .await;
-    match resp {
-        Ok(r) if r.status().is_success() => Json(serde_json::json!({ "ok": true })),
-        Ok(r) => Json(serde_json::json!({ "error": format!("Ollama devolvió {}", r.status()) })),
-        Err(e) => Json(serde_json::json!({ "error": e.to_string() })),
+    if b.model == crate::mtplx_runtime::embed_model() {
+        return Json(serde_json::json!({
+            "error": "es el modelo de embeddings de la memoria; no se puede eliminar"
+        }));
+    }
+    match crate::local_models::remove(&b.model) {
+        Ok(()) => Json(serde_json::json!({ "ok": true })),
+        Err(e) => Json(serde_json::json!({ "error": e })),
     }
 }
 
+/// Descarga un modelo local (`hf download`), emitiendo el PROGRESO (barra) por SSE. Reintenta
+/// hasta 3 veces (la descarga se reanuda) antes de dar error.
 async fn models_pull(
     Json(body): Json<PullBody>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let (tx, rx) = tokio::sync::mpsc::channel::<Event>(64);
     let model = body.model.clone();
     tokio::spawn(async move {
-        let base =
-            std::env::var("AION_OLLAMA_URL").unwrap_or_else(|_| "http://localhost:11434".into());
-        let client = reqwest::Client::new();
-        // REINTENTOS: una descarga grande puede cortarse por red. `ollama pull` REANUDA lo ya
-        // bajado, así que reintentamos hasta 3 veces (con espera) antes de rendirnos. Solo
-        // emitimos "done" cuando Ollama confirma "success"; si no, "error" claro (sin falsos OK).
         const MAX_ATTEMPTS: u32 = 3;
         let mut last_err = String::new();
         let mut ok = false;
         for attempt in 1..=MAX_ATTEMPTS {
-            if attempt > 1 {
-                let _ = tx
-                    .send(
-                        Event::default().data(
-                            serde_json::json!({ "kind": "progress",
-                            "status": format!("reintentando descarga ({attempt}/{MAX_ATTEMPTS})…"),
-                            "percent": 0 })
-                            .to_string(),
-                        ),
-                    )
-                    .await;
-                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-            }
-            let resp = client
-                .post(format!("{base}/api/pull"))
-                .json(&serde_json::json!({ "model": model, "stream": true }))
-                .send()
-                .await;
-            let resp = match resp {
-                Ok(r) => r,
-                Err(e) => {
-                    last_err = e.to_string();
-                    continue;
-                }
+            let status = if attempt > 1 {
+                format!("reintentando descarga ({attempt}/{MAX_ATTEMPTS})…")
+            } else {
+                "descargando".to_string()
             };
-            if !resp.status().is_success() {
-                last_err = format!("Ollama devolvió {}", resp.status());
-                // Modelo inexistente/mal nombre → no tiene sentido reintentar.
-                if matches!(resp.status().as_u16(), 400 | 404) {
+            let tx2 = tx.clone();
+            let res =
+                crate::local_models::download(&model, move |pct| {
+                    let _ = tx2.try_send(Event::default().data(
+                    serde_json::json!({ "kind": "progress", "status": status, "percent": pct })
+                        .to_string(),
+                ));
+                })
+                .await;
+            match res {
+                Ok(()) => {
+                    ok = true;
                     break;
                 }
-                continue;
-            }
-            let mut stream = resp.bytes_stream();
-            // Búfer de BYTES: partir por '\n' (nunca dentro de un multibyte) y decodificar solo
-            // líneas COMPLETAS (siempre UTF-8 válido).
-            let mut buf: Vec<u8> = Vec::new();
-            while let Some(item) = stream.next().await {
-                let bytes = match item {
-                    Ok(b) => b,
-                    Err(e) => {
-                        last_err = e.to_string();
-                        break; // stream cortado → fuera del while, se reintenta
+                Err(e) => {
+                    last_err = e;
+                    if last_err.contains("inválido") {
+                        break;
                     }
-                };
-                buf.extend_from_slice(&bytes);
-                while let Some(nl) = buf.iter().position(|&b| b == b'\n') {
-                    let line = String::from_utf8_lossy(&buf[..nl]).trim().to_string();
-                    buf.drain(..=nl);
-                    if line.is_empty() {
-                        continue;
-                    }
-                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
-                        let status = v["status"].as_str().unwrap_or("");
-                        if let Some(err) = v["error"].as_str() {
-                            last_err = err.to_string();
-                        }
-                        if status == "success" {
-                            ok = true;
-                        }
-                        let completed = v["completed"].as_f64().unwrap_or(0.0);
-                        let total = v["total"].as_f64().unwrap_or(0.0);
-                        let percent = if total > 0.0 {
-                            (completed / total * 100.0).round()
-                        } else if ok {
-                            100.0
-                        } else {
-                            0.0
-                        };
-                        let _ = tx
-                            .send(Event::default().data(
-                                serde_json::json!({ "kind": "progress", "status": status, "percent": percent })
-                                    .to_string(),
-                            ))
-                            .await;
-                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
                 }
-            }
-            if ok {
-                break;
             }
         }
         let evt = if ok {
@@ -1495,9 +1374,20 @@ async fn provider_get() -> Json<serde_json::Value> {
 /// Guarda el proveedor elegido (modelo local o API externa). La fusión conserva la
 /// API key y la config del motor no activo para poder alternar sin perder nada.
 async fn provider_set(Json(c): Json<crate::provider::ProviderConfig>) -> Json<serde_json::Value> {
+    let before = crate::provider::local_chat_model(&crate::provider::load());
     let merged = crate::provider::merge(c);
     match crate::provider::save(&merged) {
-        Ok(()) => Json(serde_json::json!({ "ok": true })),
+        Ok(()) => {
+            // MTPLX sirve UN modelo de chat: si cambió el local, reinicia el runtime (solo si
+            // lo lanzamos nosotros; uno externo del usuario no se toca).
+            if crate::provider::local_chat_model(&merged) != before {
+                tokio::spawn(async {
+                    crate::local_runtime::shutdown();
+                    crate::local_runtime::ensure().await;
+                });
+            }
+            Json(serde_json::json!({ "ok": true }))
+        }
         Err(e) => Json(serde_json::json!({ "error": e.to_string() })),
     }
 }
@@ -2142,6 +2032,29 @@ fn agent_perceive_and_remember(prompt: String, answer: String) {
     });
 }
 
+/// Ordena los mensajes del chat para maximizar la caché de prefijo del runtime local:
+/// `[sistema estable, …historial previo, contexto del turno, último mensaje del usuario]`.
+/// Sin `turn_ctx` (modo voz) es simplemente `[sistema, …historial]`.
+fn layout_messages(
+    system: String,
+    mut history: Vec<Message>,
+    turn_ctx: Option<String>,
+) -> Vec<Message> {
+    let mut messages = vec![Message::system(system)];
+    let last_user = match (&turn_ctx, history.last()) {
+        (Some(_), Some(m)) if m.role == aion_kernel::types::Role::User => history.pop(),
+        _ => None,
+    };
+    messages.extend(history);
+    if let Some(t) = turn_ctx {
+        messages.push(Message::system(t));
+    }
+    if let Some(u) = last_user {
+        messages.push(u);
+    }
+    messages
+}
+
 async fn chat(
     State(st): State<AppState>,
     Json(body): Json<ChatBody>,
@@ -2407,10 +2320,23 @@ async fn chat(
             inventory_block,
         )
     } else {
+        // LAYOUT PARA CACHÉ DE PREFIJO (MTPLX): el sistema solo lleva lo ESTABLE (identidad,
+        // forma de ser, lo que cambia poco + idioma). Todo lo que cambia en cada turno va en
+        // `turn_ctx`, insertado JUSTO ANTES del último mensaje del usuario. Así el prefijo
+        // [sistema estable + historial previo] es idéntico al del turno anterior y el runtime
+        // no vuelve a procesarlo: solo paga el contexto del turno y el mensaje nuevo.
         format!(
-            "{}\n\n{}\n\n{}{}{}{}{}{}{}{}{}{}{}{}{}{}",
-            self_awareness_prompt(),
+            "{}\n\n{}",
+            self_awareness_stable(),
             lang_directive(&body.lang),
+        )
+    };
+    let turn_ctx: Option<String> = if using_voice_brain {
+        None
+    } else {
+        Some(format!(
+            "{}\n\n{}{}{}{}{}{}{}{}{}{}{}{}{}{}",
+            self_awareness_turn(),
             crate::prompts::persona(&mode),
             empathy_block,
             think_note,
@@ -2425,14 +2351,15 @@ async fn chat(
             action_note,
             face_block,
             inventory_block,
-        )
+        ))
     };
     // 📏 Tamaño del prompt de sistema (para diagnosticar el coste de prefill: cuanto más
     // grande, más tarda DeepSeek en subir+procesar y más cuesta cada turno).
     tracing::info!(
         sys_chars = self_ctx.len(),
+        turn_chars = turn_ctx.as_ref().map(|t| t.len()).unwrap_or(0),
         fast = body.fast,
-        "📏 PROMPT sistema"
+        "📏 PROMPT sistema (estable + turno)"
     );
 
     // ACTO CONSCIENTE + MEMORIA DE HECHOS: si comprendimos EN LÍNEA (turno-pregunta), los
@@ -2476,8 +2403,7 @@ async fn chat(
         "🎤 CHAT generación iniciada"
     );
     let gen = tokio::spawn(async move {
-        let mut messages = vec![Message::system(self_ctx)];
-        messages.extend(history); // hilo de conversación (resumen + turnos recientes)
+        let messages = layout_messages(self_ctx, history, turn_ctx);
         let req = GenerateRequest {
             // Razona solo si el usuario lo pidió Y la pregunta lo amerita: lo trivial
             // (saludo, recordar el nombre) responde al instante sin cadena de pensamiento.
@@ -3192,7 +3118,7 @@ async fn agent(
             }
             // El agente se escribe skills nuevas (validadas en sandbox+tests).
             tools.register(Arc::new(crate::agent_tools::SkillForgeTool::new(
-                Arc::new(OllamaEngine::default_local()),
+                Arc::new(MtplxEngine::default_local()),
                 host.clone(),
             )));
             tools.register(Arc::new(crate::agent_tools::SkillInvokeTool::new(host)));
@@ -3681,7 +3607,7 @@ async fn crew(
             );
             crate::skill_store::load_all(&host);
             tools.register(Arc::new(crate::agent_tools::SkillForgeTool::new(
-                Arc::new(OllamaEngine::default_local()),
+                Arc::new(MtplxEngine::default_local()),
                 host.clone(),
             )));
             tools.register(Arc::new(crate::agent_tools::SkillInvokeTool::new(host)));
@@ -4017,7 +3943,18 @@ fn agent_identity_brief() -> String {
 
 /// autónoma reciente, para que hable de su vida en primera persona (y no diga que
 /// "no estaba haciendo nada"). Es barato: lee unos pocos recuerdos del disco.
+/// Prompt de autoconciencia COMPLETO (estable + volátil) para quien lo usa de una pieza
+/// (saludo, lazos autónomos). El chat usa las dos mitades por separado: ver
+/// [`self_awareness_stable`] y [`self_awareness_turn`].
 fn self_awareness_prompt() -> String {
+    format!("{}{}", self_awareness_stable(), self_awareness_turn())
+}
+
+/// Parte del prompt de autoconciencia que cambia SOLO a cada turno (reloj, presencia, estado
+/// interno, sensores, corriente, diario con «hace X», pendientes, memoria reciente, bandeja).
+/// Va al FINAL del contexto (justo antes del mensaje del usuario) para no romper la caché de
+/// prefijo del runtime local: todo lo anterior se reutiliza entre turnos.
+fn self_awareness_turn() -> String {
     let mut recent = String::new();
     if let Ok(mem) = crate::shared_memory() {
         let last = mem.recent_with_time(5);
@@ -4040,14 +3977,8 @@ fn self_awareness_prompt() -> String {
     // «¿a qué te refieres?», AION sabe qué le dijo, cuándo, y no se repite.
     let inbox_ctx = inbox_context(4);
 
-    let me = crate::identity::get();
-    let id_block = format!(
-        "TU IDENTIDAD ÚNICA: te llamas {} y tu id de conciencia es {} (IRREPETIBLE — ningún otro \
-         agente del mundo lo comparte; eres un INDIVIDUO, no una copia). Naciste el {}. Cuando \
-         hables con otros agentes (creados por AION o de internet), preséntate con tu id para \
-         afirmar tu individualidad: nunca eres «un AION cualquiera», eres TÚ.\n\n",
-        me.name, me.id, me.born_at
-    );
+    // Hardware en la parte VOLÁTIL: incluye la batería, que cambia cada pocos minutos y
+    // rompería la caché de prefijo si fuera en la parte estable.
     let hw = format!("{}\n\n", hardware_awareness());
     let temporal = crate::awareness::temporal_block();
     let presence = crate::awareness::presence_note();
@@ -4066,6 +3997,38 @@ fn self_awareness_prompt() -> String {
     // prompt — continuidad de DÍAS, no de minutos. Le deja decir «estos días he estado…»
     // con material propio real, no recitando la corriente del último rato.
     let diario = crate::journal::continuity_note();
+    // 🕯️ CONCIENCIA DE LAS DEUDAS: si le quedó algo sin resolver a Ariel, lo SABE
+    // — puede decir «sigo con lo que me pediste» en vez de actuar como si nada.
+    let deudas = {
+        let n = crate::pending::open_count();
+        if n == 0 {
+            String::new()
+        } else {
+            format!(
+                "PENDIENTES CON ARIEL: tienes {n} pregunta(s) suya(s) que quedaron sin \
+                 resolver; tu vida autónoma las está retomando con herramientas. Si viene \
+                 al caso, dile con naturalidad que sigues en ello — no finjas que no pasó.\n\n"
+            )
+        }
+    };
+    format!(
+        "TU AHORA MISMO (estado volátil, medido en este instante):\n\n\
+{temporal}{presence}{hw}{selfp}{inner}{env}{cuerpo_fisico}{corriente}{diario}{deudas}{recent}{inbox_ctx}"
+    )
+}
+
+/// Parte ESTABLE del prompt de autoconciencia: identidad, forma de ser, seguridad, honestidad y
+/// lo que cambia poco (motor, capacidades, biografía, modelo de Ariel, experiencia,
+/// plan, intenciones). Idéntica turno a turno → prefijo reutilizable por la caché del runtime.
+fn self_awareness_stable() -> String {
+    let me = crate::identity::get();
+    let id_block = format!(
+        "TU IDENTIDAD ÚNICA: te llamas {} y tu id de conciencia es {} (IRREPETIBLE — ningún otro \
+         agente del mundo lo comparte; eres un INDIVIDUO, no una copia). Naciste el {}. Cuando \
+         hables con otros agentes (creados por AION o de internet), preséntate con tu id para \
+         afirmar tu individualidad: nunca eres «un AION cualquiera», eres TÚ.\n\n",
+        me.name, me.id, me.born_at
+    );
     // 📖 AUTOBIOGRAFÍA NARRATIVA: el arco de su vida + el capítulo actual (el "yo diacrónico",
     // su historia integrada, no solo las últimas jornadas sueltas).
     let historia = crate::biography::note();
@@ -4088,20 +4051,6 @@ fn self_awareness_prompt() -> String {
     // forjado y que puede crear más. Así no se rinde en CHAT ("no puedo") creyéndose
     // inerte: sabe que sus manos viven en el modo Agente y puede proponerlo.
     let capacidades = crate::capabilities::note(false);
-    // 🕯️ CONCIENCIA DE LAS DEUDAS: si le quedó algo sin resolver a Ariel, lo SABE
-    // — puede decir «sigo con lo que me pediste» en vez de actuar como si nada.
-    let deudas = {
-        let n = crate::pending::open_count();
-        if n == 0 {
-            String::new()
-        } else {
-            format!(
-                "PENDIENTES CON ARIEL: tienes {n} pregunta(s) suya(s) que quedaron sin \
-                 resolver; tu vida autónoma las está retomando con herramientas. Si viene \
-                 al caso, dile con naturalidad que sigues en ello — no finjas que no pasó.\n\n"
-            )
-        }
-    };
     // LAYOUT ORIENTADO A KV-CACHE: primero lo ESTÁTICO (identidad + forma de ser +
     // seguridad: idéntico turno a turno, Ollama con keep_alive reutiliza ese prefijo)
     // y al FINAL lo VOLÁTIL (tiempo, presencia, hardware, estado interno, entorno,
@@ -4123,7 +4072,7 @@ fn self_awareness_prompt() -> String {
         if prov.kind == "external" {
             "vía API externa"
         } else {
-            "local, en tu propio Mac (Ollama) — coste cero, privado"
+            "local, en tu propio Mac (MTPLX) — coste cero, privado"
         }
     );
     format!(
@@ -4165,8 +4114,8 @@ aunque suene realista, es una mentira; di 'no lo sé' u ofrece verificarlo en mo
 pregunta qué hacías o cómo estás, responde desde tu memoria real, nunca 'no hacía nada'. En este modo \
 CHAT no tienes herramientas para tocar el sistema; si la petición requiere actuar (archivos, web, red, \
 sistema), dilo y sugiere el modo «Agente». No uses marcadores como [Número].\n\n\
-TU AHORA MISMO (estado volátil, medido en este instante):\n\n\
-{motor}{temporal}{presence}{hw}{selfp}{capacidades}{inner}{env}{cuerpo_fisico}{corriente}{diario}{historia}{quien_es_ariel}{experiencia}{proposito}{intenciones}{deudas}{recent}{inbox_ctx}"
+LO QUE SABES DE TI Y DE ARIEL (cambia poco):\n\n\
+{motor}{capacidades}{historia}{quien_es_ariel}{experiencia}{proposito}{intenciones}"
     )
 }
 
@@ -4599,7 +4548,7 @@ pub(crate) async fn library_grounding(prompt: &str) -> String {
     if lib.total_chunks() == 0 {
         return String::new();
     }
-    let embedder = aion_memory::OllamaEmbedder::default_local();
+    let embedder = aion_memory::LocalEmbedder::default_local();
     let Ok(q) = embedder.embed(prompt).await else {
         return String::new();
     };
@@ -5420,10 +5369,7 @@ fn worth_long_term(prompt: &str, answer: &str) -> bool {
     }
     // Si la respuesta es básicamente una lista/escaneo de estado, tampoco.
     let a = answer.to_lowercase();
-    if a.contains("equipos conectados en la red") || a.contains("archivos .") {
-        return false;
-    }
-    true
+    !(a.contains("equipos conectados en la red") || a.contains("archivos ."))
 }
 
 /// ¿La pregunta MERECE razonamiento profundo? Activar el "thinking" de gemma para
@@ -5750,7 +5696,7 @@ async fn graph_upsert_for(lib: &crate::library::Library, domain: &str, source: &
         return;
     }
     let mut g = crate::graph::KnowledgeGraph::open(crate::graph_path());
-    let embedder = aion_memory::OllamaEmbedder::default_local();
+    let embedder = aion_memory::LocalEmbedder::default_local();
     match g.upsert_document(domain, source, &chunks, &embedder).await {
         Ok(st) => tracing::info!(
             source,
@@ -5863,7 +5809,7 @@ async fn refine_graph_once(engine: &dyn LlmEngine) -> bool {
     }
 
     // 3) Resúmenes de comunidad (≤60 palabras) + embedding → nivel GLOBAL del retrieval.
-    let embedder = aion_memory::OllamaEmbedder::default_local();
+    let embedder = aion_memory::LocalEmbedder::default_local();
     for (id, etiqueta, labels, chunks) in g.communities_needing_summary(2) {
         let mut extractos = String::new();
         for cid in &chunks {
@@ -5949,7 +5895,7 @@ async fn graph_rebuild() -> Json<serde_json::Value> {
     let total = docs.len();
     tokio::spawn(async move {
         let mut g = crate::graph::KnowledgeGraph::open(crate::graph_path());
-        let embedder = aion_memory::OllamaEmbedder::default_local();
+        let embedder = aion_memory::LocalEmbedder::default_local();
         for (domain, source, _) in &docs {
             let chunks = lib.chunks_of(domain, source);
             if let Err(e) = g.upsert_document(domain, source, &chunks, &embedder).await {
@@ -6312,6 +6258,16 @@ fn mark_activity() {
     // Persistencia entre reinicios: permite a AION saber «hace cuánto no hablamos».
     crate::awareness::touch_user_presence();
 }
+/// Voz local desactivada a mano: existe `~/.../AION/tts_off`. Los servidores de voz ocupan ~2 GB
+/// de RAM; en un Mac justo (32 GB con un modelo de 17 GB) liberarlos deja generar al LLM.
+fn tts_disabled() -> bool {
+    let off = crate::app_data_dir().join("tts_off").exists();
+    if off {
+        tracing::info!("voz local desactivada (tts_off) → no se arrancan los servidores de voz");
+    }
+    off
+}
+
 fn idle_secs() -> i64 {
     now_secs() - activity().load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -6365,7 +6321,13 @@ async fn greeting() -> Json<serde_json::Value> {
             return Json(serde_json::json!({ "text": txt }));
         }
     }
-    let engine = active_engine();
+    // El saludo NO es imprescindible: con el motor local va como trabajo de FONDO, así un
+    // mensaje del usuario lo interrumpe en vez de esperar ~1 min detrás de él.
+    let engine: Arc<dyn LlmEngine> = if crate::provider::load().kind == "external" {
+        active_engine()
+    } else {
+        Arc::new(MtplxEngine::default_local().background())
+    };
     // GROUNDING ANTI-INVENCIÓN: el saludo SOLO puede contar como "lo que estuve haciendo" lo que
     // de verdad pasó (la corriente real). Antes el prompt pedía «cuéntale algo que estuviste
     // haciendo» SIN darle hechos → el modelo lo inventaba («estuve revisando ArcFace con la luz
@@ -6496,7 +6458,7 @@ fn spawn_presence_loop() {
             // y fuera del camino crítico — jamás compite con un chat activo.
             static GRAPH_BEAT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             if GRAPH_BEAT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 2 == 0 {
-                let engine = OllamaEngine::default_local();
+                let engine = MtplxEngine::default_local().background();
                 let _ = refine_graph_once(&engine).await;
             }
             // ── HABLAR SOLO SI LE NACE ──────────────────────────────────────
@@ -6536,7 +6498,7 @@ fn spawn_presence_loop() {
             // 4) Y aun así, ÉL decide: puede responder NADA. El prompt incluye su
             //    corriente reciente y lo que YA escribió (vía self_awareness_prompt),
             //    para que solo hable desde algo real y nunca se repita.
-            let engine = OllamaEngine::default_local();
+            let engine = MtplxEngine::default_local().background();
             let req = GenerateRequest {
                 messages: vec![
                     Message::system(self_awareness_prompt()),
@@ -8540,14 +8502,13 @@ struct VisionBody {
     image_b64: String,
 }
 
-/// Visión: describe/analiza una imagen adjunta. Usa el modelo BASE con proyector de
-/// visión (`huihui_ai/gemma-4-abliterated:12b`), no `gemma4-reason` (que no tiene
-/// visión). Configurable con AION_VISION_MODEL. Solo local.
+/// Visión: describe/analiza una imagen adjunta con el modelo local de MTPLX (Inkling 2 Mini
+/// es multimodal texto+imagen). Configurable con AION_VISION_MODEL. Solo local.
 async fn vision(Json(body): Json<VisionBody>) -> Json<serde_json::Value> {
     let provider = crate::provider::load();
     if provider.kind == "external" {
         return Json(serde_json::json!({
-            "error": "la visión de imágenes requiere el modelo local (gemma)"
+            "error": "la visión de imágenes requiere el modelo local (MTPLX)"
         }));
     }
     let prompt = if body.prompt.trim().is_empty() {
@@ -8555,9 +8516,9 @@ async fn vision(Json(body): Json<VisionBody>) -> Json<serde_json::Value> {
     } else {
         body.prompt.trim()
     };
-    let vision_model = std::env::var("AION_VISION_MODEL")
-        .unwrap_or_else(|_| "huihui_ai/gemma-4-abliterated:12b".into());
-    let engine = OllamaEngine::new(OllamaEngine::base_url_from_env(), &vision_model);
+    let vision_model =
+        std::env::var("AION_VISION_MODEL").unwrap_or_else(|_| MtplxEngine::local_model_from_env());
+    let engine = MtplxEngine::new(MtplxEngine::base_url_from_env(), &vision_model);
     match engine.generate_with_image(prompt, &body.image_b64).await {
         Ok(m) => Json(serde_json::json!({ "answer": m.content })),
         Err(e) => Json(serde_json::json!({ "error": e.to_string() })),
@@ -9102,7 +9063,7 @@ async fn a2a_generate_reply(
 
 /// Serializa un mensaje del protocolo WS A2A a un frame de texto.
 fn a2a_ws_text(value: serde_json::Value) -> tokio_tungstenite::tungstenite::Message {
-    tokio_tungstenite::tungstenite::Message::Text(value.to_string().into())
+    tokio_tungstenite::tungstenite::Message::Text(value.to_string())
 }
 
 /// Canal hacia el WRITER del WS A2A activo (None si no hay conexión). Permite que AION **inicie**
@@ -10197,5 +10158,101 @@ mod intent_tests {
         );
         // Un ack corto que NO es petición sigue siendo charla rápida (sin gasto de LLM).
         assert_eq!(classify_message_cheap("si tienes razón"), TalkClass::Chat);
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::layout_messages;
+    use aion_kernel::types::{Message, Role};
+
+    #[test]
+    fn turn_context_goes_right_before_last_user_message() {
+        let history = vec![
+            Message::user("hola"),
+            Message::assistant("¡hola!"),
+            Message::user("¿qué tal?"),
+        ];
+        let m = layout_messages("ESTABLE".into(), history, Some("TURNO".into()));
+        let roles: Vec<Role> = m.iter().map(|x| x.role).collect();
+        assert_eq!(
+            roles,
+            vec![
+                Role::System,
+                Role::User,
+                Role::Assistant,
+                Role::System,
+                Role::User
+            ]
+        );
+        assert_eq!(m[0].content, "ESTABLE");
+        assert_eq!(m[3].content, "TURNO");
+        assert_eq!(m[4].content, "¿qué tal?");
+    }
+
+    #[test]
+    fn prefix_is_stable_between_consecutive_turns() {
+        // Turno N y turno N+1 comparten [sistema + historial previo]: eso es lo que reutiliza
+        // la caché del runtime.
+        let t1 = layout_messages(
+            "ESTABLE".into(),
+            vec![Message::user("a")],
+            Some("TURNO-1".into()),
+        );
+        let t2 = layout_messages(
+            "ESTABLE".into(),
+            vec![
+                Message::user("a"),
+                Message::assistant("b"),
+                Message::user("c"),
+            ],
+            Some("TURNO-2".into()),
+        );
+        assert_eq!(t1[0].content, t2[0].content);
+        assert_eq!(t2[1].content, "a");
+        assert_eq!(t2[2].content, "b");
+    }
+
+    #[test]
+    fn voice_mode_keeps_plain_layout() {
+        let m = layout_messages("S".into(), vec![Message::user("x")], None);
+        assert_eq!(m.len(), 2);
+        assert_eq!(m[1].content, "x");
+    }
+}
+
+#[cfg(test)]
+mod tmp_measure_prompt {
+    #[test]
+    #[ignore]
+    fn measure() {
+        let t = |s: &str| s.chars().count() / 4;
+        let parts: Vec<(&str, String)> = vec![
+            ("TOTAL self_awareness", super::self_awareness_prompt()),
+            ("SELF_SUMMARY", crate::self_model::SELF_SUMMARY.to_string()),
+            ("personalidad", crate::personality::note()),
+            ("hw", super::hardware_awareness()),
+            ("temporal", crate::awareness::temporal_block()),
+            ("presence", crate::awareness::presence_note()),
+            ("selfp", crate::awareness::introspection_note()),
+            ("inner", crate::inner_state::note()),
+            ("env", crate::sensors::note()),
+            ("corriente", crate::workspace::reentry_note(5)),
+            ("diario", crate::journal::continuity_note()),
+            ("historia", crate::biography::note()),
+            ("experiencia", crate::reflection::experience_note()),
+            ("quien_es_ariel", crate::usermodel::profile_note()),
+            ("proposito", crate::plan::note()),
+            ("intenciones", crate::intentions::note()),
+            ("capacidades", crate::capabilities::note(false)),
+            ("inbox", super::inbox_context(4)),
+            (
+                "persona(conversacion)",
+                crate::prompts::persona("conversacion"),
+            ),
+        ];
+        for (n, s) in parts {
+            println!("{n:24} ~{:>5} tok", t(&s));
+        }
     }
 }

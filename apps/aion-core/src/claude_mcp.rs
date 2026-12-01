@@ -632,7 +632,7 @@ async fn call_tool(name: &str, args: &Value) -> Result<String, String> {
                 }
             }
 
-            let embedder = aion_memory::OllamaEmbedder::default_local();
+            let embedder = aion_memory::LocalEmbedder::default_local();
             let q = embedder.embed(query).await.map_err(|e| e.to_string())?;
             let g = crate::graph::KnowledgeGraph::open(crate::graph_path());
             let body = if mode == "global" {

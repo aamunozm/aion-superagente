@@ -19,6 +19,7 @@ struct Check {
 pub struct SeoReport {
     pub url: String,
     pub score: u32,
+    #[allow(dead_code)] // se serializa para la UI; el núcleo no lo lee
     pub title: String,
     pub markdown: String,
 }
@@ -171,7 +172,7 @@ pub async fn audit(url: &str) -> Result<SeoReport, String> {
     let title = first_title(&html);
     let desc = meta(&metas, "name", "description").unwrap_or_default();
     let viewport = meta(&metas, "name", "viewport").unwrap_or_default();
-    let robots = meta(&metas, "name", "robots").unwrap_or_default();
+    let _robots = meta(&metas, "name", "robots").unwrap_or_default();
     let og_title = meta(&metas, "property", "og:title").unwrap_or_default();
     let og_desc = meta(&metas, "property", "og:description").unwrap_or_default();
     let canonical = links
@@ -448,7 +449,7 @@ pub async fn audit(url: &str) -> Result<SeoReport, String> {
 
     let got: u32 = checks.iter().map(|c| c.pts).sum();
     let total: u32 = checks.iter().map(|c| c.max).sum();
-    let score = if total > 0 { got * 100 / total } else { 0 };
+    let score = (got * 100).checked_div(total).unwrap_or(0);
 
     // ── Informe Markdown (→ PDF con la marca) ──
     let veredicto = match score {

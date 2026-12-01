@@ -24,6 +24,9 @@ struct Span {
 }
 
 /// Bloques de alto nivel que volcamos al documento en orden.
+// Vida corta (se construyen y se vuelcan al .docx en la misma función): el tamaño del enum no
+// importa y encajonar `Paragraph` solo añadiría asignaciones.
+#[allow(clippy::large_enum_variant)]
 enum Block {
     Para(Paragraph),
     Table(Table),

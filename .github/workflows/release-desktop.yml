@@ -1,8 +1,8 @@
 name: release-desktop
 
-# Construye los instalables AUTOCONTENIDOS de AION (con Ollama embebido) para
-# macOS (universal: Apple Silicon + Intel) y Windows (NSIS x64). El usuario final
-# NO instala Docker ni Ollama: todo viaja dentro de la app.
+# Construye los instalables de AION para macOS y Windows (NSIS x64). La IA local corre
+# con MTPLX (solo Apple Silicon, `brew install youssofal/mtplx/mtplx`): en Windows AION
+# funciona con una API externa.
 #
 # Disparar manualmente (workflow_dispatch) o al publicar un tag v*.
 on:
@@ -20,8 +20,7 @@ jobs:
   # El DMG universal de macOS se genera y FIRMA (ad-hoc) en local con
   # `apps/desktop/build-universal.sh` + codesign + `gh release upload macos-latest`.
   # Razón: (1) la nube no puede firmar con tu identidad y un .app sin firma se
-  # bloquea en otros Apple Silicon; (2) vendorizar el runtime de Ollama depende de
-  # Ollama instalado localmente. Por eso este workflow solo construye Windows.
+  # bloquea en otros Apple Silicon. Por eso este workflow solo construye Windows.
 
   # ── Windows x64 (instalador NSIS) ────────────────────────────────────────
   windows:
@@ -36,8 +35,6 @@ jobs:
         with: { node-version: 22, cache: pnpm }
       - name: Instalar Tauri CLI
         run: cargo install tauri-cli --version "^2" --locked
-      - name: Vendorizar runtime Ollama (Windows x64)
-        run: powershell -ExecutionPolicy Bypass -File apps/desktop/scripts/vendor-ollama-runtime-windows.ps1
       - name: Compilar sidecars (x86_64-pc-windows-msvc)
         shell: bash
         run: |
@@ -57,7 +54,7 @@ jobs:
         shell: bash
         run: |
           gh release create windows-latest --title "AION — Windows (x64)" \
-            --notes "Instalador autocontenido de AION para Windows x64 (Ollama embebido)." \
+            --notes "Instalador de AION para Windows x64 (sin IA local: MTPLX es solo Apple Silicon; usa una API externa)." \
             || echo "release ya existe"
           gh release upload windows-latest \
             apps/desktop/src-tauri/target/release/bundle/nsis/*.exe --clobber

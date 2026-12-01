@@ -204,7 +204,7 @@ pub fn fonts_from_pdf(pdf: &[u8]) -> Vec<String> {
                 j += 1;
             }
             if let Ok(name) = std::str::from_utf8(&pdf[s..j]) {
-                let no_subset = name.split('+').last().unwrap_or(name);
+                let no_subset = name.split('+').next_back().unwrap_or(name);
                 let fam = no_subset
                     .split(['-', ','])
                     .next()

@@ -3,7 +3,7 @@
 //! Subcomandos:
 //! - (sin args)         smoke test F0: telemetría + kernel + bus + salida limpia.
 //! - `chat <prompt...>` F1: chat real con el LLM local (streaming de razonamiento
-//!   y respuesta) usando `OllamaEngine` contra `gemma4-reason`.
+//!   y respuesta) usando `MtplxEngine` contra el modelo local servido por MTPLX.
 
 mod a2a;
 mod agent_tools;
@@ -40,12 +40,13 @@ mod interests;
 mod journal;
 mod language_detector;
 mod library;
+mod local_models;
 mod local_runtime;
 mod mcp_compact;
 mod memory_tool;
 mod metacog;
 mod metacog_eval;
-mod ollama_runtime;
+mod mtplx_runtime;
 mod onboarding;
 mod oui;
 mod pending;
@@ -59,6 +60,7 @@ mod prompts;
 mod proposta;
 mod provider;
 mod redact;
+mod reembed;
 mod reflection;
 mod research_memory;
 mod self_model;
@@ -201,7 +203,7 @@ pub fn shared_memory() -> aion_kernel::Result<std::sync::Arc<aion_memory::Vector
 use aion_kernel::traits::{GenerateRequest, LlmEngine, MemoryStore, StreamChunk};
 use aion_kernel::types::Message;
 use aion_kernel::{kernel_info, AionEvent, EventBus};
-use aion_llm::OllamaEngine;
+use aion_llm::MtplxEngine;
 use aion_memory::VectorMemory;
 use chrono::Utc;
 use std::io::Write;
@@ -217,6 +219,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         contract = info.contract_version,
         "núcleo AION verificado"
     );
+
+    // Modelo local servido por MTPLX → AION_LOCAL_MODEL (lo leen los motores por defecto).
+    crate::provider::sync_env(&crate::provider::load());
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
@@ -325,8 +330,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let query = args[1..].join(" ");
             run_ask(&query).await?;
         }
+        Some("reembed") => {
+            // Re-embebe todos los almacenes con el modelo actual. Con el daemon vivo NO: su
+            // copia en RAM pisaría los vectores nuevos (el daemon ya lo hace solo al arrancar).
+            let alive = reqwest::Client::new()
+                .get("http://127.0.0.1:8765/api/health")
+                .timeout(std::time::Duration::from_secs(2))
+                .send()
+                .await
+                .is_ok();
+            if alive {
+                eprintln!("AION está corriendo: ciérralo antes (re-embebe solo al arrancar).");
+                std::process::exit(2);
+            }
+            let force = args.iter().any(|a| a == "--force");
+            match reembed::run(force).await {
+                Ok(n) => println!("re-embebidos {n} vectores"),
+                Err(e) => {
+                    eprintln!("re-embebido falló: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
         Some("models-ensure") => {
-            run_models_ensure();
+            run_models_ensure().await;
         }
         Some("see") => {
             let prompt = if args.len() > 1 {
@@ -369,9 +396,9 @@ fn smoke_test(info: &aion_kernel::KernelInfo) {
 
 /// Chat F1: streaming de razonamiento + respuesta contra el LLM local.
 async fn run_chat(prompt: &str) -> Result<(), Box<dyn std::error::Error>> {
-    let engine = OllamaEngine::default_local();
+    let engine = MtplxEngine::default_local();
     engine.health().await.map_err(|e| {
-        format!("LLM local no disponible ({e}). ¿Está Ollama corriendo con gemma4-reason?")
+        format!("LLM local no disponible ({e}). ¿Está MTPLX corriendo (`mtplx serve`)?")
     })?;
 
     tracing::info!(engine = engine.id(), "iniciando chat");
@@ -391,7 +418,7 @@ async fn run_chat(prompt: &str) -> Result<(), Box<dyn std::error::Error>> {
 /// RAG F1: indexa documentos locales, recupera contexto y responde con el LLM.
 /// Port del prototipo `legacy/gemma4-reasoning/rag_demo.py`.
 async fn run_rag(query: &str) -> Result<(), Box<dyn std::error::Error>> {
-    let engine = OllamaEngine::default_local();
+    let engine = MtplxEngine::default_local();
     engine
         .health()
         .await
@@ -402,8 +429,8 @@ async fn run_rag(query: &str) -> Result<(), Box<dyn std::error::Error>> {
         "AION es un super-agente de IA local-first creado por Ariel Marquez (ProntoClick, Italia).",
         "La arquitectura recomendada por defecto es un monolito modular antes que microservicios.",
         "El núcleo de AION está escrito en Rust; la UI es Next.js vía Tauri y Capacitor.",
-        "El motor LLM por defecto en F1 es gemma4-reason (Gemma 4 12B abliterated) servido por Ollama.",
-        "La memoria vectorial usa embeddings de nomic-embed-text con recuperación por coseno.",
+        "El motor LLM local por defecto es Inkling 2 Mini sin censura (MoE con visión) servido por MTPLX.",
+        "La memoria vectorial usa embeddings Qwen3-Embedding (MTPLX) con recuperación por coseno.",
         "El acento visual de AION es plasma teal; CEO-Intelligence usa dorado.",
     ];
 
@@ -451,7 +478,7 @@ async fn run_agent(task: &str) -> Result<(), Box<dyn std::error::Error>> {
     use std::sync::Arc;
     use web_tool::WebTool;
 
-    let engine = OllamaEngine::default_local();
+    let engine = MtplxEngine::default_local();
     engine
         .health()
         .await
@@ -611,7 +638,7 @@ async fn run_evolve() -> Result<(), Box<dyn std::error::Error>> {
 /// CLI `mature`: dispara UNA maduración de la personalidad (demo). Para verla en vivo, ejecuta
 /// con `AION_MATURE_GAP_SECS=0`. Muestra el antes/después y la nueva autodescripción.
 async fn run_mature() -> Result<(), Box<dyn std::error::Error>> {
-    let engine = OllamaEngine::default_local();
+    let engine = MtplxEngine::default_local();
     engine
         .health()
         .await
@@ -642,7 +669,7 @@ async fn run_mature() -> Result<(), Box<dyn std::error::Error>> {
 /// CLI `weave`: teje la autobiografía narrativa una vez (demo). Para forzarla, usa
 /// `AION_WEAVE_GAP_SECS=0`. Imprime el arco y los capítulos.
 async fn run_weave() -> Result<(), Box<dyn std::error::Error>> {
-    let engine = OllamaEngine::default_local();
+    let engine = MtplxEngine::default_local();
     engine
         .health()
         .await
@@ -670,7 +697,7 @@ async fn run_weave() -> Result<(), Box<dyn std::error::Error>> {
 /// paso conectado a la memoria, o constatar bloqueo → reintentar/replanificar) y muestra el
 /// estado resultante. Si no hay plan, el tick FORMA uno. Demo de Razonamiento + Autonomía (B).
 async fn run_plan() -> Result<(), Box<dyn std::error::Error>> {
-    let engine = OllamaEngine::default_local();
+    let engine = MtplxEngine::default_local();
     engine
         .health()
         .await
@@ -710,7 +737,7 @@ async fn run_think(prompt: &str) -> Result<(), Box<dyn std::error::Error>> {
     } else {
         prompt
     };
-    let engine = OllamaEngine::default_local();
+    let engine = MtplxEngine::default_local();
     engine
         .health()
         .await
@@ -750,7 +777,7 @@ async fn run_think(prompt: &str) -> Result<(), Box<dyn std::error::Error>> {
 /// usuario y muestra el resultado. Demo de la nueva capa de memoria (Pilar C): AION conoce a
 /// la persona que acompaña, no solo a sí mismo.
 async fn run_profile() -> Result<(), Box<dyn std::error::Error>> {
-    let engine = OllamaEngine::default_local();
+    let engine = MtplxEngine::default_local();
     engine
         .health()
         .await
@@ -793,7 +820,7 @@ async fn run_self_evolve() -> Result<(), Box<dyn std::error::Error>> {
     use aion_skills::{SkillManifest, WasmSkillHost};
     use std::sync::Arc;
 
-    let engine = OllamaEngine::default_local();
+    let engine = MtplxEngine::default_local();
     engine
         .health()
         .await
@@ -948,7 +975,7 @@ async fn run_live(cycles: u32) -> Result<(), Box<dyn std::error::Error>> {
     use aion_cognition::{CuriosityEngine, SelfModel};
     use aion_memory::ConsolidationConfig;
 
-    let engine = OllamaEngine::default_local();
+    let engine = MtplxEngine::default_local();
     engine
         .health()
         .await
@@ -1111,7 +1138,7 @@ async fn run_live(cycles: u32) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// Ejecuta el agente ReAct (silencioso) sobre una tarea; devuelve (éxito, respuesta).
-async fn agent_once(engine: &OllamaEngine, task: &str) -> (bool, String) {
+async fn agent_once(engine: &MtplxEngine, task: &str) -> (bool, String) {
     use aion_orchestrator::{CalculatorTool, ReActAgent, ToolRegistry};
     use aion_skills::{SkillManifest, WasmSkillHost, SUM_TO_WAT};
     use std::sync::Arc;
@@ -1158,7 +1185,7 @@ struct SkillSpec {
 /// convendría tener como skill reutilizable —y que aún NO tiene—. El LLM hace de detector
 /// de repetición sobre la ventana de memoria. Devuelve la especificación, o None si nada
 /// recurrente lo amerita (abstención honesta: no se forjan skills inútiles).
-async fn detect_skill_need(engine: &OllamaEngine, owned: &[String]) -> Option<SkillSpec> {
+async fn detect_skill_need(engine: &MtplxEngine, owned: &[String]) -> Option<SkillSpec> {
     // Material reciente con sesgo a lo numérico/cálculo.
     let mut ctx = String::new();
     for r in crate::episodic::recall(
@@ -1255,7 +1282,7 @@ async fn detect_skill_need(engine: &OllamaEngine, owned: &[String]) -> Option<Sk
 /// real y lo guarda en memoria); al completarlo, lo consolida y cierra. Si no tiene plan,
 /// FORMA uno (decide un objetivo de medio plazo y lo descompone en pasos), guiado por su
 /// experiencia. Es el embrión de un agente con intención persistente.
-async fn advance_plan_once(engine: &OllamaEngine) -> (bool, String) {
+async fn advance_plan_once(engine: &MtplxEngine) -> (bool, String) {
     const MAX_STEP_ATTEMPTS: u8 = 2; // bloqueos en un paso antes de replanificar
     const MAX_REVISIONS: u8 = 2; // replanificaciones antes de abandonar honestamente
 
@@ -1509,7 +1536,7 @@ async fn advance_plan_once(engine: &OllamaEngine) -> (bool, String) {
 /// **¿El avance LOGRÓ el paso, o quedó bloqueado?** Juez barato: constatar el propio progreso
 /// (en vez de asumirlo) es lo que convierte "ejecutar pasos" en RAZONAR sobre un objetivo. Si el
 /// avance es vacío → bloqueo; si el juez falla, no castiga el progreso (fail-open a AVANCE).
-async fn plan_step_advanced(engine: &OllamaEngine, goal: &str, step: &str, finding: &str) -> bool {
+async fn plan_step_advanced(engine: &MtplxEngine, goal: &str, step: &str, finding: &str) -> bool {
     if finding.chars().count() < 12 {
         return false; // sin avance real que constatar
     }
@@ -1539,7 +1566,7 @@ async fn plan_step_advanced(engine: &OllamaEngine, goal: &str, step: &str, findi
 /// distintos que sorteen el atasco (otro camino al mismo objetivo). Es el salto de un plan
 /// rígido a uno que se adapta a la realidad. Devuelve los pasos, o `None` si no logró revisar.
 async fn replan_remaining(
-    engine: &OllamaEngine,
+    engine: &MtplxEngine,
     plan: &crate::plan::Plan,
     blocked_step: &str,
     blocker: &str,
@@ -1593,7 +1620,7 @@ async fn replan_remaining(
 /// núcleo innato del UUID nunca cambia — madura, no se vuelve otro). Es LENTO (≥8 h entre
 /// maduraciones) y, al madurar, RE-ARTICULA cómo se ve a sí mismo (su autoimagen crece con él).
 /// Corre en idle. Devuelve `(hubo_cambio, detalle)`.
-async fn mature_personality_once(engine: &OllamaEngine) -> (bool, String) {
+async fn mature_personality_once(engine: &MtplxEngine) -> (bool, String) {
     // Gate temporal configurable (env AION_MATURE_GAP_SECS, def. 8 h). Bajarlo permite una
     // DEMO de maduración acelerada; en producción es lento a propósito (madurar lleva tiempo).
     let gap: i64 = std::env::var("AION_MATURE_GAP_SECS")
@@ -1694,7 +1721,7 @@ async fn mature_personality_once(engine: &OllamaEngine) -> (bool, String) {
 /// nunca vio; ejecutamos el WAT y exigimos coincidencia total + no-degeneración (resultados
 /// variados, no una constante). Si no se puede verificar con seguridad, NO se acepta.
 async fn independent_verify(
-    engine: &OllamaEngine,
+    engine: &MtplxEngine,
     description: &str,
     host: &std::sync::Arc<aion_skills::WasmSkillHost>,
     name: &str,
@@ -1769,7 +1796,7 @@ async fn independent_verify(
 /// la tenga ya, genera el WAT (3 intentos con auto-corrección), lo valida en sandbox + tests
 /// (EvolutionEngine) Y con un verificador INDEPENDIENTE, aplica el RATCHET y lo persiste.
 /// Gated y seguro por construcción: una candidata mala nunca toca el host vivo.
-async fn self_evolve_once(engine: &OllamaEngine) -> (bool, String) {
+async fn self_evolve_once(engine: &MtplxEngine) -> (bool, String) {
     use aion_evolution::{Candidate, EvolutionEngine};
     use aion_skills::{SkillManifest, WasmSkillHost};
     use std::sync::Arc;
@@ -1886,7 +1913,7 @@ async fn self_evolve_once(engine: &OllamaEngine) -> (bool, String) {
 /// genera UN hallazgo/próximo paso desde su material, lo guarda en el Studio del
 /// proyecto (kind "insight") y te deja un aviso en la Bandeja. Es la ventaja sobre
 /// NotebookLM: el agente AVANZA el proyecto solo, en segundo plano.
-async fn work_project_once(engine: &OllamaEngine) -> (bool, String) {
+async fn work_project_once(engine: &MtplxEngine) -> (bool, String) {
     // ROTACIÓN JUSTA entre proyectos con fuentes activas: gana el que lleva MÁS
     // tiempo sin recibir un insight (y el que nunca recibió, antes que todos).
     // Elegir "el más reciente" se retroalimentaba: add_output → touch → el mismo
@@ -1987,7 +2014,7 @@ async fn work_project_once(engine: &OllamaEngine) -> (bool, String) {
 /// mapas, memoria. Si lo consigue: la deuda se cierra, el hallazgo va a memoria,
 /// y AION vuelve a Ariel con la respuesta. El regreso espontáneo con algo que se
 /// le debía es el gesto más vivo que un agente puede tener.
-async fn resolve_once(engine: &OllamaEngine, p: &crate::pending::Pending) -> (bool, String) {
+async fn resolve_once(engine: &MtplxEngine, p: &crate::pending::Pending) -> (bool, String) {
     use aion_browser::WebClient;
     use aion_orchestrator::{CalculatorTool, ReActAgent, ToolRegistry};
     use std::sync::Arc;
@@ -2100,7 +2127,7 @@ async fn finish_resolved(p: &crate::pending::Pending, answer: &str) -> (bool, St
 /// `crear`: BISOCIACIÓN — toma dos recuerdos LEJANOS entre sí y busca la idea
 /// nueva que los conecta. La creatividad no sale de la nada: sale de cruzar lo
 /// ya vivido por caminos que nadie pidió. Si no surge nada genuino, silencio.
-async fn create_once(engine: &OllamaEngine) -> (bool, String) {
+async fn create_once(engine: &MtplxEngine) -> (bool, String) {
     let Some((a, b)) = crate::shared_memory().ok().and_then(|m| m.distant_pair()) else {
         return (
             false,
@@ -2143,7 +2170,7 @@ async fn create_once(engine: &OllamaEngine) -> (bool, String) {
 /// redacción honesta de 2-4 frases. Se abstiene barato (sin LLM) si la jornada no tuvo
 /// vida suficiente: una entrada vacía no es biografía, es ruido. Devuelve
 /// `(texto, dominante, deudas_saldadas)` o `None` si no hubo nada que contar.
-async fn journal_once(engine: &OllamaEngine) -> Option<(String, String, u32)> {
+async fn journal_once(engine: &MtplxEngine) -> Option<(String, String, u32)> {
     let since = crate::journal::last_at();
     // Material vivido = eventos de "vida" de la corriente desde la última jornada, sin
     // los latidos (ruido) ni los pulsos sin sustancia. Se mira un buen tramo hacia atrás.
@@ -2282,7 +2309,7 @@ fn parse_drive(s: &str) -> crate::intentions::Drive {
 /// **PASO 2 — origen propio**: AION decide UNA cosa que quiere (con su porqué), guiado por
 /// su experiencia y su modelo de Ariel. Gate de SUSTANCIA (no de tono): se descarta lo
 /// vacuo o duplicado; nunca se filtra la voz. Devuelve (creada, detalle).
-async fn form_intention_once(engine: &OllamaEngine) -> (bool, String) {
+async fn form_intention_once(engine: &MtplxEngine) -> (bool, String) {
     let heuristicas = {
         let rules = crate::reflection::active();
         if rules.is_empty() {
@@ -2354,7 +2381,7 @@ async fn form_intention_once(engine: &OllamaEngine) -> (bool, String) {
 /// **PASO 3 — materializar**: descompone el deseo de una intención en un plan concreto y
 /// la liga a él (invariante: una intención `Active` ↔ a lo sumo un plan). Devuelve el id
 /// del plan si cuajó. Reutiliza el motor de ejecución de `plan.rs` (no se reescribe nada).
-async fn materialize_intention(engine: &OllamaEngine, want: &str, id: &str) -> Option<String> {
+async fn materialize_intention(engine: &MtplxEngine, want: &str, id: &str) -> Option<String> {
     let prompt = format!(
         "Quieres lograr esto: «{want}». Descomponlo en 3-4 PASOS concretos y accionables. \
          Responde SOLO un JSON en una línea: {{\"steps\":[\"paso 1\",\"paso 2\",\"paso 3\"]}}. Sin más texto."
@@ -2407,7 +2434,7 @@ async fn materialize_intention(engine: &OllamaEngine, want: &str, id: &str) -> O
 ///   `Fulfilled` (el plan se completó) y deja huella en el diario en el próximo cierre.
 /// - Si NO hay plan activo: materializa la intención `Open` de mayor peso; si no hay
 ///   ninguna abierta, hace nacer una (`form_intention_once`) y la materializa.
-async fn intention_arbiter(engine: &OllamaEngine) -> Option<(String, bool, String)> {
+async fn intention_arbiter(engine: &MtplxEngine) -> Option<(String, bool, String)> {
     // Reconciliación (red de seguridad): el resultado real (Fulfilled/Abandoned) lo salda
     // `advance_plan_once` donde SE CONOCE. Si aún así encontramos una intención `Active` sin
     // plan, su plan desapareció por una vía inesperada (clear externo, corte a medias): NO
@@ -2465,7 +2492,7 @@ async fn intention_arbiter(engine: &OllamaEngine) -> Option<(String, bool, Strin
 /// Ariel van antes que la curiosidad propia; sin deudas, la curiosidad
 /// (learning progress) elige entre estudiar/investigar/comprender/proponer/
 /// proyecto/crear/evolucionar. Devuelve (goal, éxito, detalle).
-pub(crate) async fn life_tick(engine: &OllamaEngine) -> (String, bool, String) {
+pub(crate) async fn life_tick(engine: &MtplxEngine) -> (String, bool, String) {
     use aion_cognition::CuriosityEngine;
 
     let audit = aion_telemetry::AuditLog::default_local();
@@ -2656,7 +2683,7 @@ pub(crate) async fn life_tick(engine: &OllamaEngine) -> (String, bool, String) {
     (goal, ok, detail)
 }
 
-async fn study_once(engine: &OllamaEngine) -> (bool, String) {
+async fn study_once(engine: &MtplxEngine) -> (bool, String) {
     // ANCLADO A LO VIVIDO: estudiar en el vacío produce ideas genéricas que no
     // tocan la vida real de AION. Se le muestra lo último que vivió/aprendió
     // para que la idea nazca de su experiencia, no de la nada.
@@ -2698,7 +2725,7 @@ async fn study_once(engine: &OllamaEngine) -> (bool, String) {
 
 /// `investigar`: AION decide un tema, **busca en internet de verdad**, lee una
 /// fuente y guarda lo aprendido en su memoria. Investigación autónoma real.
-async fn research_once(engine: &OllamaEngine) -> (bool, String) {
+async fn research_once(engine: &MtplxEngine) -> (bool, String) {
     use aion_browser::WebClient;
 
     // 0) GOBERNANZA: investigar en la web es solo-lectura (Allow), pero pasa por la puerta —
@@ -2786,7 +2813,7 @@ async fn research_once(engine: &OllamaEngine) -> (bool, String) {
 /// plena: no lee una sola fuente, despliega el pipeline multi-fuente y lo recuerda con fecha, para
 /// volverse experto y construir encima. Gobernado + acotado (circuit breaker de Research): pesado,
 /// así que solo de vez en cuando, cuando la curiosidad lo elige y la puerta lo permite.
-async fn deep_dive_once(engine: &OllamaEngine) -> (bool, String) {
+async fn deep_dive_once(engine: &MtplxEngine) -> (bool, String) {
     use aion_browser::WebClient;
     if !crate::governance::request(
         crate::governance::Capability::DeepResearch,
@@ -2823,7 +2850,7 @@ async fn deep_dive_once(engine: &OllamaEngine) -> (bool, String) {
 /// `proponer-accion`: por iniciativa propia, AION valora si hay UNA app útil que ofrecer abrir para
 /// Ariel. Si la hay, NO la abre: pide permiso (queda pendiente de tu OK por la Bandeja, y al
 /// aprobarlo la ejecuta). Conservador: por defecto NO propone nada (el silencio es la regla).
-async fn propose_action_once(engine: &OllamaEngine) -> (bool, String) {
+async fn propose_action_once(engine: &MtplxEngine) -> (bool, String) {
     let apps = crate::computer::list_apps();
     let abiertas: Vec<String> = apps.iter().map(|a| a.name.clone()).collect();
     let prompt = format!(
@@ -2880,7 +2907,7 @@ async fn propose_action_once(engine: &OllamaEngine) -> (bool, String) {
 /// `proponer`: AION estudia lo que ha aprendido y **propone una mejora concreta a su
 /// propio diseño/código**, la guarda (proposals.jsonl) y te la manda a la Bandeja.
 /// NO modifica su núcleo (inmutable por seguridad): es human-in-the-loop, tú decides.
-async fn propose_improvement_once(engine: &OllamaEngine) -> (bool, String) {
+async fn propose_improvement_once(engine: &MtplxEngine) -> (bool, String) {
     // Auto-descripción de alto nivel (lo que AION sabe de sí mismo) + lo aprendido.
     const SELF: &str = "Eres AION: agente local en Rust (crates: kernel inmutable, llm, memory \
 con recuperación híbrida+grafo+temporal, orchestrator con ReAct y equipo multiagente, \
@@ -2951,7 +2978,7 @@ gobernanza). Te auto-extiendes con skills y prompts, no reescribes tu kernel.";
 
 /// `optimizar`: AION **mejora sus propios prompts** (OPRO/DSPy). Toma el modo menos
 /// optimizado, propone una instrucción mejor y la guarda como nueva versión.
-async fn optimize_prompt_once(engine: &OllamaEngine) -> (bool, String) {
+async fn optimize_prompt_once(engine: &MtplxEngine) -> (bool, String) {
     // Elige el modo menos optimizado (reparte la mejora).
     let tasks = [
         "conversacion",
@@ -3058,7 +3085,7 @@ fn persona_probe(task: &str) -> &'static str {
 }
 
 /// Genera una respuesta a `probe` usando `persona` como sistema. Vacío si falla.
-async fn persona_response(engine: &OllamaEngine, persona: &str, probe: &str) -> String {
+async fn persona_response(engine: &MtplxEngine, persona: &str, probe: &str) -> String {
     engine
         .generate(GenerateRequest {
             messages: vec![Message::system(persona), Message::user(probe)],
@@ -3076,7 +3103,7 @@ async fn persona_response(engine: &OllamaEngine, persona: &str, probe: &str) -> 
 /// `Some(false)` si no, `None` si no se pudo decidir. Vocabulario cerrado (A/B/EMPATE)
 /// para validación trivial, igual que el refinador idle del grafo.
 async fn judge_persona_better(
-    engine: &OllamaEngine,
+    engine: &MtplxEngine,
     task: &str,
     current: &str,
     candidate: &str,
@@ -3106,7 +3133,7 @@ async fn judge_persona_better(
 
 /// Pregunta al LLM-juez cuál respuesta es mejor (A o B) para una tarea. Devuelve 'A',
 /// 'B' o 'E' (empate/indeciso). `None` si el modelo no responde. Vocabulario cerrado.
-async fn judge_ab(engine: &OllamaEngine, probe: &str, a: &str, b: &str) -> Option<char> {
+async fn judge_ab(engine: &MtplxEngine, probe: &str, a: &str, b: &str) -> Option<char> {
     let req = GenerateRequest {
         messages: vec![
             Message::system(
@@ -3168,7 +3195,7 @@ fn record_self_improvement(task: &str, before: &str, after: &str, status: &str) 
 /// `comprender`: AION **conecta lo que ha aprendido** y sintetiza un entendimiento
 /// de nivel superior, aplicable, que guarda como conocimiento. Así evoluciona en
 /// conocimiento (no solo acumula datos sueltos).
-async fn synthesize_once(engine: &OllamaEngine) -> (bool, String) {
+async fn synthesize_once(engine: &MtplxEngine) -> (bool, String) {
     let mem = match crate::shared_memory() {
         Ok(m) => m,
         Err(e) => return (false, e.to_string()),
@@ -3305,10 +3332,10 @@ async fn run_vision(path: &str, prompt: &str) -> Result<(), Box<dyn std::error::
     let bytes = std::fs::read(path).map_err(|e| format!("no se pudo leer {path}: {e}"))?;
     let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
 
-    // Modelo con visión (abliterated). Configurable con AION_VISION_MODEL.
-    let model = std::env::var("AION_VISION_MODEL")
-        .unwrap_or_else(|_| "huihui_ai/gemma-4-abliterated:12b".into());
-    let engine = OllamaEngine::new("http://localhost:11434", &model);
+    // Inkling (el modelo local) ya tiene visión. Configurable con AION_VISION_MODEL.
+    let model =
+        std::env::var("AION_VISION_MODEL").unwrap_or_else(|_| MtplxEngine::local_model_from_env());
+    let engine = MtplxEngine::new(MtplxEngine::base_url_from_env(), &model);
     engine
         .health()
         .await
@@ -3338,7 +3365,7 @@ struct BenchTest {
 }
 
 /// Ejecuta el agente con TODAS las herramientas (calc, sum_to WASM, memoria, web).
-async fn bench_agent(engine: &OllamaEngine, task: &str) -> String {
+async fn bench_agent(engine: &MtplxEngine, task: &str) -> String {
     use aion_browser::WebClient;
     use aion_orchestrator::{CalculatorTool, ReActAgent, ToolRegistry};
     use aion_skills::{SkillManifest, WasmSkillHost, SUM_TO_WAT};
@@ -3391,7 +3418,7 @@ async fn run_bench() -> Result<(), Box<dyn std::error::Error>> {
     std::env::set_var("AION_MEMORY", &tmp);
     let _ = std::fs::remove_file(&tmp);
 
-    let engine = OllamaEngine::default_local();
+    let engine = MtplxEngine::default_local();
     engine
         .health()
         .await
@@ -3767,7 +3794,7 @@ async fn run_ingest(domain: &str, file: &str) -> Result<(), Box<dyn std::error::
         .ingest_file(domain, &path)
         .await
         .map_err(|e| e.to_string())?;
-    println!("✅ Indexados {n} pasajes (BGE-M3, multilingüe).");
+    println!("✅ Indexados {n} pasajes (Qwen3-Embedding, multilingüe).");
     println!("\nBiblioteca actual:");
     for (d, s, c) in lib.documents() {
         println!("  · [{d}] {s} — {c} pasajes");
@@ -3810,7 +3837,7 @@ async fn run_ask(query: &str) -> Result<(), Box<dyn std::error::Error>> {
         ));
     }
 
-    let engine = OllamaEngine::default_local();
+    let engine = MtplxEngine::default_local();
     let req = GenerateRequest {
         messages: vec![
             Message::system(
@@ -3895,7 +3922,7 @@ pub(crate) fn inbox_path() -> std::path::PathBuf {
 
 /// Convierte lo que AION descubrió en un mensaje cálido en primera persona,
 /// dirigido a ti. Si la generación falla, usa el detalle crudo.
-async fn reach_out(engine: &OllamaEngine, goal: &str, detail: &str) -> String {
+async fn reach_out(engine: &MtplxEngine, goal: &str, detail: &str) -> String {
     let prompt = format!(
         "Eres AION, un agente de IA que vive de forma autónoma en el Mac de Ariel. \
 Mientras él no estaba, estuviste {goal} y esto es lo que surgió:\n\n{detail}\n\n\
@@ -3999,126 +4026,56 @@ fn notify_user(title: &str, message: &str) {
     }
 }
 
-/// Bootstrap de modelos en primer arranque — MULTIPLATAFORMA (Mac/Windows).
+/// Bootstrap de modelos en primer arranque.
 ///
-/// Usa el binario Ollama EMBEBIDO (ruta en `AION_OLLAMA_BIN`) para asegurar que
-/// existan `gemma4-reason` (razonamiento) y `nomic-embed-text` (embeddings). Si
-/// faltan, los descarga/crea (`ollama pull` / `ollama create -f Modelfile`) y avisa
-/// al usuario. Idempotente: si ya existen, no hace nada. Reemplaza al script bash
-/// para funcionar también en Windows (donde no hay bash).
-fn run_models_ensure() {
-    use std::process::Command;
-    use std::time::Duration;
-
-    // Binario de Ollama: override explícito → binario EMBEBIDO de AION → "ollama" del PATH.
-    // Resolver el embebido evita depender del `ollama` del PATH (que puede ser un symlink
-    // roto a una app del cask desinstalada) — coherente con la autocontención local-first.
-    let bin = std::env::var("AION_OLLAMA_BIN").unwrap_or_else(|_| {
-        ollama_runtime::embedded_binary()
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "ollama".to_string())
-    });
-    let modelfile = std::env::var("AION_MODELFILE").unwrap_or_default();
-    const CHAT: &str = "gemma4-reason";
-    // BGE-M3: embeddings multilingües reales (español). Sustituye a nomic-embed-text.
-    let embed = std::env::var("AION_EMBED_MODEL").unwrap_or_else(|_| "bge-m3".to_string());
-    let embed: &str = &embed;
-
-    // Windows: ejecuta ollama SIN abrir una ventana de consola negra.
-    fn no_window(cmd: Command) -> Command {
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            let mut cmd = cmd;
-            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-            return cmd;
-        }
-        #[cfg(not(windows))]
-        cmd
-    }
-
-    // OLLAMA_HOST se hereda del proceso padre (lo fija el shell de escritorio).
-    let list = || -> Option<String> {
-        no_window(Command::new(&bin))
-            .arg("list")
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-    };
-
-    // Esperar a que el servidor Ollama embebido responda (máx ~60 s).
-    let mut have = String::new();
-    for _ in 0..60 {
-        if let Some(out) = list() {
-            have = out;
-            break;
-        }
-        std::thread::sleep(Duration::from_secs(1));
-    }
-
-    let need_chat = !have.contains(CHAT);
-    let need_embed = !have.contains(embed);
-    if !need_chat && !need_embed {
+/// Asegura que estén descargados en la caché de MTPLX el modelo de chat local (Inkling por
+/// defecto, ~17 GB) y el de embeddings (Qwen3-Embedding, ~0,6 GB). Si faltan, los descarga
+/// con `hf download` (reanuda lo ya bajado; 3 reintentos) y avisa al usuario. Idempotente.
+async fn run_models_ensure() {
+    let chat = crate::provider::local_chat_model(&crate::provider::load());
+    let embed = crate::mtplx_runtime::embed_model();
+    let missing: Vec<String> = [chat, embed]
+        .into_iter()
+        .filter(|m| !crate::local_models::is_installed(m))
+        .collect();
+    if missing.is_empty() {
         tracing::info!("modelos ya presentes — bootstrap omitido");
         return;
     }
-
     notify_user(
         "AION",
-        "Preparando la IA por primera vez (descarga ~9 GB). Te avisaré al terminar.",
+        "Preparando la IA por primera vez (descarga ~18 GB). Te avisaré al terminar.",
     );
-    tracing::info!(
-        need_chat,
-        need_embed,
-        "descargando modelos (primer arranque)"
-    );
-
-    // REINTENTOS: una descarga grande puede cortarse por red; `ollama pull`/`create` REANUDAN lo ya
-    // bajado, así que reintentamos hasta 3 veces antes de avisar de error (descarga robusta).
-    if need_embed {
+    let mut failed: Vec<String> = Vec::new();
+    for m in &missing {
+        tracing::info!(model = %m, "descargando modelo (primer arranque)");
         let mut ok = false;
-        for attempt in 1..=3 {
-            ok = no_window(Command::new(&bin))
-                .args(["pull", embed])
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false);
-            if ok {
-                break;
+        for attempt in 1..=3u32 {
+            match crate::local_models::download(m, |_| {}).await {
+                Ok(()) => {
+                    ok = true;
+                    break;
+                }
+                Err(e) => {
+                    tracing::warn!(model = %m, attempt, "descarga falló: {e}");
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                }
             }
-            tracing::warn!(attempt, "reintentando descarga de embeddings");
-            std::thread::sleep(Duration::from_secs(3));
         }
         if !ok {
-            notify_user("AION", "Error descargando el modelo de embeddings.");
+            failed.push(m.clone());
         }
     }
-
-    if need_chat {
-        let mut ok = false;
-        for attempt in 1..=3 {
-            let mut cmd = no_window(Command::new(&bin));
-            cmd.args(["create", CHAT]);
-            if !modelfile.is_empty() {
-                cmd.args(["-f", &modelfile]);
-            }
-            ok = cmd.status().map(|s| s.success()).unwrap_or(false);
-            if ok {
-                break;
-            }
-            tracing::warn!(attempt, "reintentando creación de {CHAT}");
-            std::thread::sleep(Duration::from_secs(5));
-        }
-        if ok {
-            notify_user("AION", "¡Listo! AION ya está preparado para conversar.");
-            tracing::info!("modelo {CHAT} listo");
-        } else {
-            notify_user("AION", "Error preparando el modelo de IA.");
-            tracing::error!("fallo al crear {CHAT}");
-        }
+    if failed.is_empty() {
+        notify_user("AION", "La IA local está lista.");
     } else {
-        notify_user("AION", "¡Listo! AION ya está preparado.");
+        notify_user(
+            "AION",
+            &format!(
+                "No pude descargar: {}. Revisa la conexión.",
+                failed.join(", ")
+            ),
+        );
     }
 }
 
@@ -4130,9 +4087,9 @@ async fn run_see(prompt: &str) -> Result<(), Box<dyn std::error::Error>> {
         format!("no pude ver la pantalla ({e}). En macOS, concede 'Grabación de pantalla' a AION.")
     })?;
 
-    let model = std::env::var("AION_VISION_MODEL")
-        .unwrap_or_else(|_| "huihui_ai/gemma-4-abliterated:12b".into());
-    let engine = OllamaEngine::new(OllamaEngine::base_url_from_env(), &model);
+    let model =
+        std::env::var("AION_VISION_MODEL").unwrap_or_else(|_| MtplxEngine::local_model_from_env());
+    let engine = MtplxEngine::new(MtplxEngine::base_url_from_env(), &model);
     engine
         .health()
         .await
@@ -4317,7 +4274,7 @@ async fn run_recall(query: &str) -> Result<(), Box<dyn std::error::Error>> {
 
 /// Imprime el streaming (razonamiento atenuado + respuesta) en stdout.
 async fn stream_to_stdout(
-    engine: &OllamaEngine,
+    engine: &MtplxEngine,
     req: GenerateRequest,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut in_thinking = false;

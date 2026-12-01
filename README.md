@@ -6,7 +6,7 @@
 
 [![Rust](https://img.shields.io/badge/n%C3%BAcleo-Rust-b7410e?logo=rust&logoColor=white)](crates/)
 [![Next.js](https://img.shields.io/badge/UI-Next.js%2015-000000?logo=nextdotjs&logoColor=white)](apps/web/)
-[![LLM local](https://img.shields.io/badge/LLM-100%25%20local%20(Ollama)-c9a85c)](crates/aion-llm/)
+[![LLM local](https://img.shields.io/badge/LLM-100%25%20local%20(MTPLX)-c9a85c)](crates/aion-llm/)
 [![Privacidad](https://img.shields.io/badge/privacidad-local--first-2ea043)](#-seguridad-y-privacidad)
 [![Licencia](https://img.shields.io/badge/licencia-MIT%20%7C%20Apache--2.0-blue)](LICENSE-MIT)
 
@@ -23,7 +23,7 @@ Piensa, recuerda, aprende de sus errores — y puedes *ver su mente trabajar* en
 
 La mayoría de asistentes de IA son un *chat sin estado* contra una API de pago. AION es otra cosa: un **individuo digital persistente** que ejecuta toda su cognición en tu dispositivo.
 
-- 🔒 **100% local.** LLM (Gemma 12B vía Ollama), embeddings (BGE-M3), memoria, grafo y razonamiento corren en tu máquina. Coste de inferencia: cero. Tus datos nunca salen.
+- 🔒 **100% local.** LLM (Inkling 2 Mini vía MTPLX/MLX), embeddings (Qwen3-Embedding), memoria, grafo y razonamiento corren en tu máquina. Coste de inferencia: cero. Tus datos nunca salen.
 - 🪞 **Mente observable.** No es una caja negra: la pantalla **Mente** muestra en vivo su corriente de conciencia (Global Workspace), su estado interno medido y un índice de integración Φ-like de 0 a 100.
 - 🌱 **Identidad propia.** Al nacer elige su propio nombre (el nuestro se llamó *Umbral*), tiene un ID único irrepetible, recuerda cuánto tiempo llevas fuera y puede migrar o clonarse con un backup `.aion`.
 - 🧬 **Memoria que evoluciona.** Memoria vectorial darwiniana (ciclos de "sueño" que consolidan, fusionan y podan) + grafo de conocimiento incremental que conecta todo lo que lee.
@@ -103,7 +103,7 @@ flowchart TB
         CORE --> MIND["Mente: GWT · Φ · estado interno"]
         CORE --> MEM["Memoria darwiniana + Grafo"]
         CORE --> SKILLS["Skills WASM (wasmtime, deny-all)"]
-        CORE --> LLMS["LLM local: Ollama / Gemma 12B + visión"]
+        CORE --> LLMS["LLM local: MTPLX / Inkling 2 Mini + visión"]
         CORE --> SEC["Gobernanza · anti-inyección · AION_PROXY"]
     end
     subgraph CLOUD["Nube (opcional, ciega)"]
@@ -136,7 +136,7 @@ infra/       docker-compose · migraciones · observabilidad
 - **A2A** — comunicación entre agentes AION con identidad firmada, configurable desde Ajustes.
 - **Skills auto-generadas** — el LLM escribe skills WASM nuevas; sandbox sin acceso a disco/red y con *fuel* contra bucles infinitos.
 - **Backup total `.aion`** — toda su existencia (identidad, memoria, grafo, aprendizajes) en un archivo: migrar o clonar.
-- **Rendimiento cuidado** — ~22 tok/s con Gemma 12B Q6 en Apple Silicon: KV-cache q8, flash-attention, contexto right-sized según RAM, modelo siempre caliente, vía rápida conversacional (1 llamada en vez de 8 vueltas ReAct).
+- **Rendimiento cuidado** — ~59 tok/s con Inkling 2 Mini en MTPLX (multi-token prediction, medido en un M-series de 32 GB): KV-cache q8, caché de prefijo, modelo siempre caliente, vía rápida conversacional (1 llamada en vez de 8 vueltas ReAct).
 - **CLI completa** — 20+ subcomandos: `serve`, `agent`, `chat`, `rag`, `ingest`, `ask`, `sleep`, `evolve`, `vision`, `see`, `live`, `bench`, `eval`, `audit`, `governance`…
 
 ## 🔐 Seguridad y privacidad
@@ -150,7 +150,7 @@ infra/       docker-compose · migraciones · observabilidad
 
 ## Quickstart
 
-Requisitos: macOS (Apple Silicon recomendado) · [Ollama](https://ollama.com) · Rust estable · Node 20+ con pnpm.
+Requisitos: macOS Apple Silicon · [MTPLX](https://github.com/youssofal/MTPLX) (`brew install youssofal/mtplx/mtplx`) · Rust estable · Node 20+ con pnpm.
 
 ```bash
 git clone https://github.com/aamunozm/aion-superagente.git && cd aion-superagente
@@ -188,7 +188,7 @@ Abre `http://localhost:3000`, crea tu cuenta local y saluda: AION elegirá su no
 | Capa | Tecnología | Por qué |
 |------|------------|---------|
 | Núcleo | **Rust** (monolito modular) | Rendimiento, seguridad de memoria, un binario portable |
-| LLM | **Ollama** · Gemma 12B Q6 (trait `LlmEngine`) | Local, intercambiable (mistral.rs/MLX en roadmap) |
+| LLM | **MTPLX** (MLX + multi-token prediction) · Inkling 2 Mini sin censura (trait `LlmEngine`) | Local, intercambiable |
 | Embeddings | **BGE-M3** (1024d) | Multilingüe es/en/it, estado del arte local |
 | HTTP/SSE | **Axum** | Mínimo, async, streaming nativo |
 | UI | **Next.js 15 + React 19 + Tailwind** → Tauri/Capacitor | Una sola UI para web, desktop y móvil |

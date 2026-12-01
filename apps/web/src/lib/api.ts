@@ -1084,10 +1084,14 @@ export type SystemScan = {
   tier: string;
   tier_reason: string;
 };
+/** Modelo local por defecto de AION (pack MTPLX; debe coincidir con aion_llm::MTPLX_DEFAULT_MODEL). */
+export const DEFAULT_LOCAL_MODEL = "munaikh/Inkling-2-Mini-Uncensored-AtomicChat-MTPLX-4bit";
+
 export type ModelOption = {
   id: string;
   name: string;
-  ollama_name: string;
+  /** Id del repo de Hugging Face que sirve MTPLX. */
+  model_id: string;
   size_gb: number;
   tier: string;
   note: string;
@@ -1282,7 +1286,7 @@ export const flowsMigrate = () =>
 /// Descarga un modelo local con progreso (SSE).
 export type InstalledModel = { name: string; size_gb: number };
 
-/** Modelos locales ya instalados en Ollama. */
+/** Modelos locales ya descargados (caché de MTPLX / Hugging Face). */
 export async function modelsInstalled(): Promise<InstalledModel[]> {
   const r = await jsonCall<{ installed: InstalledModel[] }>(`/api/models/installed`);
   return r.installed;

@@ -57,8 +57,8 @@ export default function OnboardingPage() {
   }, []);
 
   // Espera ACTIVA a que el modelo esté realmente listo (descargado y cargable) antes de continuar.
-  // Resuelve el problema del «Continuar» prematuro: el chat fallaba con Ollama 500 porque el modelo
-  // aún se estaba descargando (o preparando en segundo plano, caso del recomendado).
+  // Resuelve el problema del «Continuar» prematuro: el chat fallaba porque el modelo aún se
+  // estaba descargando o MTPLX todavía lo estaba cargando en memoria.
   async function waitModelReady() {
     for (let i = 0; i < 900; i++) {
       // ~30 min de margen
@@ -71,7 +71,7 @@ export default function OnboardingPage() {
       }
       await new Promise((r) => setTimeout(r, 2000));
     }
-    setError("el modelo tarda demasiado en prepararse; revisa que Ollama esté corriendo.");
+    setError("el modelo tarda demasiado en prepararse; revisa que MTPLX esté corriendo.");
   }
 
   async function startInstall() {
@@ -86,24 +86,20 @@ export default function OnboardingPage() {
         return;
       }
       if (!chosen) return;
-      await providerSet({ kind: "local", model: chosen.ollama_name });
       setStep("install");
       setProgress(0);
-      if (chosen.ollama_name === "gemma4-reason") {
-        // El sistema lo provisiona en segundo plano (bootstrap): no hay % de descarga, esperamos.
-        setProgressMsg("AION está preparando el modelo recomendado… (no cierres esta ventana)");
-      } else {
-        setProgressMsg("Descargando el modelo…");
-        await modelsPull(chosen.ollama_name, (e) => {
-          if (e.kind === "progress") {
-            setProgress(e.percent ?? 0);
-            setProgressMsg(e.status ?? "Descargando…");
-          } else if (e.kind === "error") {
-            setError(e.text ?? "error al descargar");
-          }
-        });
-        setProgressMsg("Verificando el modelo…");
-      }
+      setProgressMsg("Descargando el modelo…");
+      await modelsPull(chosen.model_id, (e) => {
+        if (e.kind === "progress") {
+          setProgress(e.percent ?? 0);
+          setProgressMsg(e.status ?? "Descargando…");
+        } else if (e.kind === "error") {
+          setError(e.text ?? "error al descargar");
+        }
+      });
+      // Con el modelo ya en disco, activarlo reinicia MTPLX con él.
+      await providerSet({ kind: "local", model: chosen.model_id });
+      setProgressMsg("Cargando el modelo en memoria…");
       // En TODOS los casos: no dejamos continuar hasta confirmar que el modelo responde.
       await waitModelReady();
     } catch (e) {

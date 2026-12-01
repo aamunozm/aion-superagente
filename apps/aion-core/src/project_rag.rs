@@ -1,7 +1,7 @@
 //! **RAG por PROYECTO sobre las fuentes** (estilo NotebookLM, pero el agente además ACTÚA).
 //!
 //! Reutiliza el MISMO motor de embeddings que la memoria de AION —BGE-M3 vía
-//! [`aion_memory::OllamaEmbedder`] + [`aion_memory::cosine`]— pero con un índice **AISLADO por
+//! [`aion_memory::LocalEmbedder`] + [`aion_memory::cosine`]— pero con un índice **AISLADO por
 //! proyecto**: un archivo `projects/<pid>/source_index.jsonl` por proyecto. Así la información de
 //! un proyecto NUNCA se cruza con la de otro (archivos distintos), y queda SEPARADA de la memoria
 //! de hechos de AION (no la contaminamos con texto crudo de documentos del usuario).
@@ -11,7 +11,7 @@
 //! a las fuentes ACTIVAS. Si aún no hay índice (Ollama caído o proyecto viejo), se cae con
 //! elegancia al grounding clásico por prefijo ([`crate::projects::grounding`]).
 
-use aion_memory::{cosine, OllamaEmbedder};
+use aion_memory::{cosine, LocalEmbedder};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -90,7 +90,7 @@ pub async fn reindex(pid: &str) -> usize {
         let _ = std::fs::remove_file(&path);
         return 0;
     }
-    let embedder = OllamaEmbedder::default_local();
+    let embedder = LocalEmbedder::default_local();
     let mut chunks: Vec<Chunk> = Vec::new();
     for src in &srcs {
         for piece in chunk_text(&src.content, CHUNK_CHARS) {
@@ -155,7 +155,7 @@ async fn retrieve(pid: &str, query: &str, k: usize) -> Vec<(String, String, Stri
         .filter(|s| s.active)
         .map(|s| s.id)
         .collect();
-    let embedder = OllamaEmbedder::default_local();
+    let embedder = LocalEmbedder::default_local();
     let Ok(q) = embedder.embed(query).await else {
         return Vec::new();
     };

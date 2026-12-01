@@ -4,10 +4,10 @@ Super-agente de IA **local-first**: razona, recuerda, actúa, evoluciona y **viv
 Todo el cómputo y los datos en tu Mac; la nube solo gestiona auth/licencias/sync (cifrado).
 
 ## Requisitos
-- **Ollama** corriendo con los modelos:
-  - `gemma4-reason` (chat/razonamiento/agente, abliterated Q6_K)
-  - `nomic-embed-text` (memoria/embeddings)
-  - `huihui_ai/gemma-4-abliterated:12b` (visión, opcional)
+- **MTPLX** (`brew install youssofal/mtplx/mtplx`, solo Apple Silicon). AION lo arranca solo y
+  descarga en el primer arranque (`aion-core models-ensure`, ~18 GB):
+  - `munaikh/Inkling-2-Mini-Uncensored-AtomicChat-MTPLX-4bit` (chat/razonamiento/agente/visión, sin censura, 17,2 GB; pide 32 GB de RAM)
+  - `mlx-community/Qwen3-Embedding-0.6B-8bit` (memoria/embeddings)
 - **Rust** (`~/.cargo/env`) para compilar; la app de escritorio ya viene compilada.
 
 ## App de escritorio (recomendado) — un clic

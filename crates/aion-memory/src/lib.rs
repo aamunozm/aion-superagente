@@ -11,7 +11,7 @@
 mod embedder;
 mod vector;
 
-pub use embedder::OllamaEmbedder;
+pub use embedder::LocalEmbedder;
 pub use vector::{
     canonical_project, is_unknown_time, ConsolidationConfig, ConsolidationReport, MemoryRecord,
     NormalizeReport, ProjectStat, VectorMemory,

@@ -34,7 +34,7 @@
 use aion_kernel::traits::GenerateRequest;
 use aion_kernel::traits::LlmEngine;
 use aion_kernel::types::Message;
-use aion_llm::OllamaEngine;
+use aion_llm::MtplxEngine;
 use serde::{Deserialize, Serialize};
 use std::sync::Mutex;
 
@@ -171,7 +171,7 @@ pub fn experience_note() -> String {
 
 /// Embeber un texto con el modelo local (BGE-M3). Fail-soft: vector vacío si Ollama no responde.
 async fn embed(text: &str) -> Vec<f32> {
-    aion_memory::OllamaEmbedder::default_local()
+    aion_memory::LocalEmbedder::default_local()
         .embed(text)
         .await
         .unwrap_or_default()
@@ -192,7 +192,7 @@ enum Verdict {
 
 /// ¿Las dos heurísticas se CONTRADICEN? Una sola pregunta de vocabulario cerrado (SI/NO).
 /// Ante fallo del modelo devuelve `false`: el peor caso es un duplicado, no una pérdida.
-async fn contradicts(engine: &OllamaEngine, a: &str, b: &str) -> bool {
+async fn contradicts(engine: &MtplxEngine, a: &str, b: &str) -> bool {
     let req = GenerateRequest {
         messages: vec![
             Message::system(
@@ -227,7 +227,7 @@ async fn govern(
     items: &[Rule],
     cand_emb: &[f32],
     candidate: &str,
-    engine: &OllamaEngine,
+    engine: &MtplxEngine,
 ) -> Verdict {
     if cand_emb.is_empty() {
         return Verdict::Insert;
@@ -426,7 +426,7 @@ async fn gather_trajectories() -> String {
 /// **UN ciclo del lazo de reflexión.** Lee trayectorias recientes, pide al modelo local
 /// UNA regla generalizada (o «NINGUNA»), la pasa por las guardas de gobernanza y la
 /// consolida (o refuerza/descarta). Devuelve `(hubo_cambio, detalle)` como `life_tick`.
-pub async fn reflect_once(engine: &OllamaEngine) -> (bool, String) {
+pub async fn reflect_once(engine: &MtplxEngine) -> (bool, String) {
     let now = chrono::Utc::now().timestamp();
     // UN SOLO RMW por ciclo: cargar una vez, mutar en memoria (decaimiento + veredicto) y
     // guardar una sola vez al final. Evita las ~5 lecturas + 3 escrituras del JSONL que hacía

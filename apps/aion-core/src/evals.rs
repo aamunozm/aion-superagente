@@ -9,7 +9,7 @@ use crate::{memory_path, memory_tool::MemoryTool};
 use aion_browser::WebClient;
 use aion_kernel::traits::LlmEngine;
 use aion_kernel::EventBus;
-use aion_llm::OllamaEngine;
+use aion_llm::MtplxEngine;
 use aion_memory::VectorMemory;
 use aion_orchestrator::{CalculatorTool, ReActAgent, ToolRegistry};
 use std::sync::Arc;
@@ -142,7 +142,7 @@ async fn setup_graph_fixture() -> bool {
         return false;
     }
     let mut g = crate::graph::KnowledgeGraph::open(crate::graph_path());
-    let embedder = aion_memory::OllamaEmbedder::default_local();
+    let embedder = aion_memory::LocalEmbedder::default_local();
     for source in ["eval-vega.md", "eval-lumen.md"] {
         let chunks = lib.chunks_of("evals-kg", source);
         if g.upsert_document("evals-kg", source, &chunks, &embedder)
@@ -187,7 +187,7 @@ async fn build_tools() -> Arc<ToolRegistry> {
 /// Ejecuta el harness: cada caso k veces, reporta pass^k (tasa de éxito sobre k).
 pub async fn run(k: usize) -> Result<(), Box<dyn std::error::Error>> {
     let k = k.max(1);
-    let engine = OllamaEngine::default_local();
+    let engine = MtplxEngine::default_local();
     engine
         .health()
         .await

@@ -211,41 +211,36 @@ pub fn scan() -> SystemScan {
 pub struct ModelOption {
     pub id: String,
     pub name: String,
-    /// Nombre para `ollama pull` (o "gemma4-reason" para el modelo propio).
-    pub ollama_name: String,
+    /// Id del repo de Hugging Face que sirve MTPLX (`hf download <model_id>`).
+    pub model_id: String,
     pub size_gb: f64,
     pub tier: String,
     pub note: String,
     pub recommended: bool,
 }
 
-/// Catálogo de modelos LOCALES por nivel, marcando el recomendado para `tier`.
+/// Catálogo de modelos LOCALES (packs MTPLX) por nivel, marcando el recomendado para `tier`.
+/// Tamaños verificados en Hugging Face (nov-2026). Solo los packs MTPLX aprovechan la
+/// multi-token prediction; cualquier modelo MLX corre igual, pero más lento (AR).
 pub fn catalog(tier: &str) -> Vec<ModelOption> {
-    let m = |id: &str, name: &str, ollama: &str, size: f64, t: &str, note: &str| ModelOption {
+    let m = |id: &str, name: &str, model_id: &str, size: f64, t: &str, note: &str| ModelOption {
         id: id.into(),
         name: name.into(),
-        ollama_name: ollama.into(),
+        model_id: model_id.into(),
         size_gb: size,
         tier: t.into(),
         note: note.into(),
         recommended: t == tier,
     };
-    // Solo modelos SIN CENSURA (abliterated / uncensored), quantizados y recientes.
     vec![
-        // ── Bajo consumo (equipos modestos / poca RAM) ──
-        m("llama32-1b-ablit", "Llama 3.2 1B · abliterated", "huihui_ai/llama3.2-abliterate:1b", 1.3, "bajo",
-          "Sin censura, ultraligero (Q4). Arranca en casi cualquier equipo."),
-        m("llama32-3b-ablit", "Llama 3.2 3B · abliterated", "huihui_ai/llama3.2-abliterate:3b", 2.0, "bajo",
-          "Sin censura (Q4), algo más capaz manteniendo bajo consumo."),
-        // ── Medio (equilibrio calidad/velocidad) ──
-        m("dolphin3-8b", "Dolphin 3 8B · uncensored", "dolphin3:8b", 4.9, "medio",
-          "Sin censura (Q4), muy buen equilibrio para uso diario."),
-        m("qwen25-7b-ablit", "Qwen 2.5 7B · abliterated", "huihui_ai/qwen2.5-abliterate:7b", 4.7, "medio",
-          "Sin censura (Q4), fuerte en razonamiento y código."),
-        // ── Superior (máxima calidad) ──
-        m("gemma4-reason", "Gemma 4 12B · razonamiento (AION)", "gemma4-reason", 9.8, "superior",
-          "El modelo propio de AION: Gemma 4 12B abliterated Q6 con razonamiento. Sin censura y de máxima calidad."),
-        m("qwen25-14b-ablit", "Qwen 2.5 14B · abliterated", "huihui_ai/qwen2.5-abliterate:14b", 9.0, "superior",
-          "Sin censura (Q4), alternativa potente de alta calidad."),
+        // ── Bajo consumo (8 GB de RAM o más) ──
+        m("qwen35-4b", "Qwen 3.5 4B · MTPLX", "Youssofal/Qwen3.5-4B-MTPLX-Optimized-Speed", 2.6, "bajo",
+          "Pack oficial MTPLX, ligero y rápido. Con los filtros de seguridad del modelo original."),
+        // ── Medio (16 GB o más) ──
+        m("qwen35-9b", "Qwen 3.5 9B · MTPLX", "Youssofal/Qwen3.5-9B-MTPLX-Optimized-Speed", 8.7, "medio",
+          "Pack oficial MTPLX, buen equilibrio para uso diario. Con filtros de seguridad."),
+        // ── Superior (32 GB o más) ──
+        m("inkling2-mini-uncensored", "Inkling 2 Mini · sin censura (AION)", aion_llm::MTPLX_DEFAULT_MODEL, 17.2, "superior",
+          "El modelo de AION: Inkling 2 Mini sin censura, MoE con visión (texto + imagen), MTP 4-bit. Pide 32 GB de RAM."),
     ]
 }

@@ -7,7 +7,7 @@ use aion_browser::{BrowserDriver, WebClient};
 use aion_evolution::{Candidate, EvolutionEngine};
 use aion_kernel::traits::{GenerateRequest, LlmEngine, MemoryStore, SkillHost};
 use aion_kernel::types::Message;
-use aion_llm::OllamaEngine;
+use aion_llm::MtplxEngine;
 use aion_memory::VectorMemory;
 use aion_orchestrator::{Tool, ToolCategory};
 use aion_skills::{SkillManifest, WasmSkillHost};
@@ -749,7 +749,7 @@ impl Tool for GraphSearchTool {
                     .into(),
             );
         }
-        let embedder = aion_memory::OllamaEmbedder::default_local();
+        let embedder = aion_memory::LocalEmbedder::default_local();
         let q = embedder
             .embed(query)
             .await
@@ -868,8 +868,8 @@ impl Tool for ScreenSeeTool {
             input.trim()
         };
         let model = std::env::var("AION_VISION_MODEL")
-            .unwrap_or_else(|_| "huihui_ai/gemma-4-abliterated:12b".into());
-        let engine = OllamaEngine::new(OllamaEngine::base_url_from_env(), model);
+            .unwrap_or_else(|_| MtplxEngine::local_model_from_env());
+        let engine = MtplxEngine::new(MtplxEngine::base_url_from_env(), model);
         engine
             .generate_with_image(prompt, &b64)
             .await
@@ -2273,8 +2273,8 @@ impl Tool for BrowserSeeTool {
             input.trim()
         };
         let model = std::env::var("AION_VISION_MODEL")
-            .unwrap_or_else(|_| "huihui_ai/gemma-4-abliterated:12b".into());
-        let engine = OllamaEngine::new(OllamaEngine::base_url_from_env(), model);
+            .unwrap_or_else(|_| MtplxEngine::local_model_from_env());
+        let engine = MtplxEngine::new(MtplxEngine::base_url_from_env(), model);
         engine
             .generate_with_image(prompt, &b64)
             .await
@@ -2619,12 +2619,12 @@ impl Tool for RememberTool {
 /// WASM (WAT) con el LLM, lo **valida en sandbox con tests** y, si pasa, lo
 /// registra para poder usarlo. Auto-escritura segura (gated por sandbox+oráculo).
 pub struct SkillForgeTool {
-    engine: Arc<OllamaEngine>,
+    engine: Arc<MtplxEngine>,
     host: Arc<WasmSkillHost>,
 }
 
 impl SkillForgeTool {
-    pub fn new(engine: Arc<OllamaEngine>, host: Arc<WasmSkillHost>) -> Self {
+    pub fn new(engine: Arc<MtplxEngine>, host: Arc<WasmSkillHost>) -> Self {
         Self { engine, host }
     }
 }

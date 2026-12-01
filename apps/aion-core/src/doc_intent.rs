@@ -94,7 +94,7 @@ struct Protos {
 static PROTOS: OnceCell<Protos> = OnceCell::const_new();
 
 async fn embed(text: &str) -> Vec<f32> {
-    aion_memory::OllamaEmbedder::default_local()
+    aion_memory::LocalEmbedder::default_local()
         .embed(text)
         .await
         .unwrap_or_default()

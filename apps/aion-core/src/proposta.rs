@@ -177,7 +177,7 @@ pub async fn compose(
     engine: &dyn LlmEngine,
     project_id: Option<&str>,
     task: &str,
-    context: &str,
+    _context: &str,
 ) -> Result<(String, String, Vec<String>), String> {
     // ── 1. Material del proyecto: instrucciones (notas) + contenido de las fuentes ──
     let mut material = String::new();

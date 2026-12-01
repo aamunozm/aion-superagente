@@ -103,7 +103,7 @@ export default function ChatPage() {
   const lastSpokenRef = useRef<number>(-1);
   // El dictado, al terminar de oírte, envía directamente lo transcrito.
   const dictation = useDictation(lang, (text) => { void runSend(text); });
-  // Proveedor del motor (local Ollama / API externa) para el indicador + toggle del header.
+  // Proveedor del motor (local MTPLX / API externa) para el indicador + toggle del header.
   const [prov, setProv] = useState<ProviderState | null>(null);
   const [provBusy, setProvBusy] = useState(false);
 

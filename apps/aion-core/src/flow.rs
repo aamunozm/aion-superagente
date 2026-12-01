@@ -112,6 +112,7 @@ pub fn trigger_node(flow: &Flow) -> Option<&Node> {
 }
 
 /// ¿Toca ejecutar por intervalo? (igual que el motor lineal; solo `Interval`).
+#[allow(dead_code)] // API del motor de flujos; aún sin llamador fuera de los tests.
 pub fn is_due(flow: &Flow, now_ms: u64) -> bool {
     if !flow.enabled {
         return false;

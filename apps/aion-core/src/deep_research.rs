@@ -552,8 +552,8 @@ mod tests {
                     &cfg.model,
                 ))
             } else {
-                Box::new(aion_llm::OllamaEngine::new(
-                    aion_llm::OllamaEngine::base_url_from_env(),
+                Box::new(aion_llm::MtplxEngine::new(
+                    aion_llm::MtplxEngine::base_url_from_env(),
                     &cfg.model,
                 ))
             };
